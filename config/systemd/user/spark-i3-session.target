@@ -1,0 +1,16 @@
+# spark-desktop: the "Spark i3" graphical session as seen by systemd --user.
+# Linked to ~/.config/systemd/user/ by install.sh. bin/spark-session starts it after
+# exporting DISPLAY & co. to the user manager, and stops it when i3 exits.
+#
+# BindsTo= pulls in graphical-session.target (which refuses a manual start) for as long
+# as this target is active, so user services that are WantedBy=/PartOf= the graphical
+# session start with i3 and stop when it exits. This is the documented pattern for
+# session managers that are not systemd-aware (see "graphical-session.target" in
+# systemd.special(7)).
+
+[Unit]
+Description=Spark i3 session (spark-desktop)
+Documentation=man:systemd.special(7)
+BindsTo=graphical-session.target
+Wants=graphical-session-pre.target
+After=graphical-session-pre.target

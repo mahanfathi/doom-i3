@@ -1,0 +1,1059 @@
+#!/usr/bin/python3
+"""spark-fetch: system info beside an original spark mark, coloured from the theme.
+
+usage:
+  spark-fetch              the mark and the info, in the current theme's colours
+  spark-fetch --no-logo    the info only
+  spark-fetch --plain      no colours, icons or mark (for pipes, logs and bug reports)
+  spark-fetch --center     centre it in the terminal
+  spark-fetch --hold       centre it, redraw on resize, close with q, Esc or Enter
+  spark-fetch --size       print "COLUMNS ROWS", the terminal size it needs
+  spark-fetch --theme N    colours of themes/N.theme instead of the current theme
+  spark-fetch -h|--help    this text
+
+Works over SSH without X. Colours are 24-bit when COLORTERM is truecolor or 24bit, else
+the 16 ANSI colours; NO_COLOR or TERM=dumb turns them off, and output into a pipe or a
+file is plain text. A terminal too narrow for the mark gets the info alone, and values
+are cut (with an ellipsis) only when even that does not fit. It only reads: files under
+/proc, /sys and /etc, the dpkg status, and the status commands nvidia-smi and
+`tailscale status --json`, whose answers are cached for 60 s in
+$XDG_RUNTIME_DIR/spark-desktop. It never prints IP addresses, network names, tokens or
+environment variables.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+SPARK = os.environ.get("SPARK_HOME") or os.path.expanduser("~/spark-desktop")
+sys.path.insert(0, os.path.join(SPARK, "lib"))
+import sparklib  # noqa: E402
+
+CACHE = sparklib.RUN / "fetch-cache.json"
+SLOW_TTL = 60.0          # nvidia-smi and tailscale answers
+GAP = 4                  # columns between the mark and the info
+LABEL_W = 10             # widest label ("packages", "terminal") plus two spaces
+
+# Midnight, for when the theme file cannot be read.
+FALLBACK = {
+    "bg": "#1a1b26", "fg": "#c0caf5", "fg_dim": "#a9b1d6", "muted": "#565f89",
+    "bg_hl": "#292e42", "accent": "#bb9af7", "accent2": "#7dcfff", "ok": "#9ece6a",
+    "warn": "#e0af68", "urgent": "#f7768e", "name": "Midnight",
+}
+
+# nf-md icons (U+F0000 and up)
+ICON = {
+    "os": "\U000f0548", "linux": "\U000f033d", "host": "\U000f048b", "kernel": "\U000f0ec0",
+    "uptime": "\U000f0150", "packages": "\U000f03d6", "shell": "\U000f07b7",
+    "wm": "\U000f056e", "theme": "\U000f03d8", "terminal": "\U000f018d",
+    "font": "\U000f06d6", "cpu": "\U000f0ee0", "gpu": "\U000f08ae", "memory": "\U000f035b",
+    "disk": "\U000f02ca", "network": "\U000f059f",
+}
+
+# MIDR part numbers of Arm Ltd. cores (implementer 0x41). Checked on this box:
+# 0xd85 = Cortex-X925 (3.9 GHz, 2 MB L2), 0xd87 = Cortex-A725 (2.8 GHz, 512 KB L2).
+ARM_PARTS = {
+    0xd03: "Cortex-A53", 0xd04: "Cortex-A35", 0xd05: "Cortex-A55", 0xd07: "Cortex-A57",
+    0xd08: "Cortex-A72", 0xd09: "Cortex-A73", 0xd0a: "Cortex-A75", 0xd0b: "Cortex-A76",
+    0xd0c: "Neoverse-N1", 0xd0d: "Cortex-A77", 0xd40: "Neoverse-V1", 0xd41: "Cortex-A78",
+    0xd44: "Cortex-X1", 0xd46: "Cortex-A510", 0xd47: "Cortex-A710", 0xd48: "Cortex-X2",
+    0xd49: "Neoverse-N2", 0xd4b: "Cortex-A78C", 0xd4d: "Cortex-A715", 0xd4e: "Cortex-X3",
+    0xd4f: "Neoverse-V2", 0xd80: "Cortex-A520", 0xd81: "Cortex-A720", 0xd82: "Cortex-X4",
+    0xd84: "Neoverse-V3", 0xd85: "Cortex-X925", 0xd87: "Cortex-A725", 0xd8e: "Neoverse-N3",
+}
+
+TERMINALS = {
+    "alacritty": "alacritty", "kitty": "kitty", "wezterm-gui": "wezterm", "foot": "foot",
+    "gnome-terminal-": "gnome-terminal", "xterm": "xterm", "uxterm": "xterm",
+    "urxvt": "urxvt", "konsole": "konsole", "tilix": "tilix", "xfce4-terminal": "xfce4-terminal",
+    "terminator": "terminator", "st": "st", "ptyxis-agent": "ptyxis", "code": "vscode",
+}
+
+# The mark: an original lightning "spark", a polygon in a 22 x 30 pixel box. Each text
+# row shows two pixel rows with half blocks, so it is 22 columns by 15 rows. Every edge
+# moves a whole number of pixels per two pixel rows, so the staircases stay regular.
+MARK_W, MARK_H = 22, 30
+BOLT = [(9.0, 0.0), (19.0, 0.0), (13.0, 12.0), (20.0, 12.0), (0.0, 32.0), (7.0, 18.0), (0.0, 18.0)]
+SPARKS = {(1, 1): "accent2", (11, 17): "accent"}   # (text row, column): four-point sparkles
+
+
+# ---- small helpers ----------------------------------------------------------------------
+
+def read(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def run(cmd: list[str], timeout: float = 2.0) -> str:
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return res.stdout if res.returncode == 0 else ""
+
+
+def which(name: str) -> str | None:
+    for d in (os.environ.get("PATH") or "/usr/bin:/bin").split(os.pathsep):
+        p = os.path.join(d or ".", name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+class Cache:
+    """Answers of slow or repeated probes in $SPARK_RUN/fetch-cache.json."""
+
+    def __init__(self) -> None:
+        import json
+        self._json = json
+        try:
+            self.data = json.loads(read(str(CACHE)) or "{}")
+        except ValueError:
+            self.data = {}
+        self.dirty = False
+
+    def get(self, key: str, stamp: str, compute):
+        ent = self.data.get(key)
+        if isinstance(ent, dict) and ent.get("s") == stamp:
+            return ent.get("v")
+        val = compute()
+        self.data[key] = {"s": stamp, "v": val}
+        self.dirty = True
+        return val
+
+    def ttl(self, key: str, seconds: float, compute):
+        now = time.time()
+        ent = self.data.get(key)
+        if isinstance(ent, dict) and isinstance(ent.get("t"), (int, float)) and 0 <= now - ent["t"] < seconds:
+            return ent.get("v")
+        val = compute()
+        self.data[key] = {"t": now, "v": val}
+        self.dirty = True
+        return val
+
+    def save(self) -> None:
+        if self.dirty:
+            try:
+                sparklib.atomic_write(CACHE, self._json.dumps(self.data))
+            except OSError:
+                pass
+
+
+def version_of(cache: Cache, path: str | None, args: list[str], pattern: str) -> str:
+    """First match of PATTERN in `PATH ARGS`, cached until the binary changes."""
+    if not path:
+        return ""
+    try:
+        stamp = f"{os.stat(path).st_mtime_ns}"
+    except OSError:
+        return ""
+
+    def probe() -> str:
+        m = re.search(pattern, run([path, *args], timeout=1.5))
+        return m.group(1) if m else ""
+    return cache.get(f"ver:{path}", stamp, probe) or ""
+
+
+def proc_stat(pid: int) -> tuple[str, int] | None:
+    """(comm, ppid) of PID."""
+    s = read(f"/proc/{pid}/stat")
+    i, j = s.find("("), s.rfind(")")
+    if i < 0 or j < 0:
+        return None
+    fields = s[j + 2:].split()
+    try:
+        return s[i + 1:j], int(fields[1])
+    except (IndexError, ValueError):
+        return None
+
+
+WM_NAMES = {"i3", "gnome-shell", "sway", "Hyprland", "bspwm", "openbox", "xfwm4", "kwin_x11",
+            "kwin_wayland", "picom", "polybar"}
+
+
+def my_processes() -> set[str]:
+    """Names of the window managers, bars and compositors this user runs on this host.
+
+    Containers (Docker test sessions run as the same uid) live in another PID namespace,
+    so a process only counts when it shares ours.
+    """
+    uid, names = os.getuid(), set()
+    try:
+        own_ns = os.readlink("/proc/self/ns/pid")
+    except OSError:
+        own_ns = None
+    try:
+        entries = os.scandir("/proc")
+    except OSError:
+        return names
+    with entries:
+        for e in entries:
+            if not e.name.isdigit():
+                continue
+            try:
+                if e.stat().st_uid != uid:
+                    continue
+                with open(f"/proc/{e.name}/comm") as fh:
+                    comm = fh.read().strip()
+                if comm in WM_NAMES and comm not in names:
+                    if own_ns is None or os.readlink(f"/proc/{e.name}/ns/pid") == own_ns:
+                        names.add(comm)
+            except OSError:
+                continue
+    return names
+
+
+def human_bytes(n: float) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
+        if n < 1024 or unit == "PiB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KiB") or n >= 100 else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} PiB"
+
+
+# ---- probes: each returns a list of (text, role) segments, or None to skip the row ------
+# roles: fg (content), dim (secondary), sep (punctuation), ok/warn/off (status dots),
+# accent/accent2, grad:T (a usage bar cell, T along accent2 -> accent), track (the bar's
+# empty part) and align (padding that lines the usage bars up)
+
+Seg = tuple[str, str]
+SEP = ("  \u00b7  ", "sep")
+ALIGN = ("  ", "align")   # padded so that the usage bars of every row start in one column
+
+
+def os_release() -> dict[str, str]:
+    out = {}
+    for line in read("/etc/os-release").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip().strip('"')
+    return out
+
+
+def probe_os(info: dict) -> list[Seg] | None:
+    rel = info["os"]
+    name = rel.get("PRETTY_NAME") or rel.get("NAME") or "Linux"
+    return [(name, "fg"), (" " + os.uname().machine, "dim")]
+
+
+def probe_host(_: dict) -> list[Seg] | None:
+    dgx = {}
+    for line in read("/etc/dgx-release").splitlines():
+        if line.startswith(("DGX_PRETTY_NAME=", "DGX_OTA_VERSION=", "DGX_SWBUILD_VERSION=")):
+            k, v = line.split("=", 1)
+            dgx[k] = v.strip().strip('"')
+    if dgx.get("DGX_PRETTY_NAME"):
+        segs = [(dgx["DGX_PRETTY_NAME"], "fg")]
+        ver = dgx.get("DGX_OTA_VERSION") or dgx.get("DGX_SWBUILD_VERSION")
+        if ver:
+            segs += [SEP, ("DGX OS " + ver, "dim")]
+        return segs
+    model = (read("/sys/devices/virtual/dmi/id/product_name").strip()
+             or read("/proc/device-tree/model").strip("\x00 \n"))
+    if not model or model.lower() in ("system product name", "to be filled by o.e.m."):
+        return None
+    return [(model.replace("_", " "), "fg")]
+
+
+def probe_kernel(_: dict) -> list[Seg] | None:
+    return [(os.uname().release, "fg")]
+
+
+def probe_uptime(_: dict) -> list[Seg] | None:
+    try:
+        secs = int(float(read("/proc/uptime").split()[0]))
+    except (IndexError, ValueError):
+        return None
+    d, rem = divmod(secs, 86400)
+    h, rem = divmod(rem, 3600)
+    m = rem // 60
+    parts = []
+    if d:
+        parts.append(f"{d} day{'s' if d != 1 else ''}")
+    if h:
+        parts.append(f"{h} hour{'s' if h != 1 else ''}")
+    if not d and (m or not h):
+        parts.append(f"{m} min{'s' if m != 1 else ''}")
+    return [(", ".join(parts[:2]), "fg")]
+
+
+def probe_packages(_: dict) -> list[Seg] | None:
+    segs: list[Seg] = []
+    try:
+        with open("/var/lib/dpkg/status", "rb") as fh:
+            n = fh.read().count(b"\nStatus: install ok installed")
+        if n:
+            segs += [(str(n), "fg"), (" dpkg", "dim")]
+    except OSError:
+        pass
+    try:
+        snaps = sum(1 for e in os.scandir("/snap") if os.path.exists(os.path.join(e.path, "current"))
+                    and e.name not in ("bin", "README"))
+    except OSError:
+        snaps = 0
+    if snaps:
+        segs += [SEP, (str(snaps), "fg"), (" snap", "dim")] if segs else [(str(snaps), "fg"), (" snap", "dim")]
+    try:
+        flat = len(os.listdir("/var/lib/flatpak/app"))
+    except OSError:
+        flat = 0
+    if flat:
+        segs += [SEP, (str(flat), "fg"), (" flatpak", "dim")]
+    return segs or None
+
+
+def probe_shell(info: dict) -> list[Seg] | None:
+    path = os.environ.get("SHELL") or ""
+    name = os.path.basename(path)
+    if not name:
+        return None
+    ver = version_of(info["cache"], path if os.path.isabs(path) else which(name), ["--version"],
+                     r"(\d+\.\d+(?:\.\d+)?)")
+    return [(name, "fg")] + ([(" " + ver, "dim")] if ver else [])
+
+
+def probe_wm(info: dict) -> list[Seg] | None:
+    procs = info["procs"]
+    cache = info["cache"]
+    if "i3" in procs:
+        ver = version_of(cache, which("i3"), ["--version"], r"version (\d+\.\d+(?:\.\d+)?)")
+        segs = [("i3", "fg")] + ([(" " + ver, "dim")] if ver else [])
+    elif "gnome-shell" in procs:
+        ver = version_of(cache, which("gnome-shell"), ["--version"], r"(\d+(?:\.\d+)*)")
+        segs = [("GNOME Shell", "fg")] + ([(" " + ver, "dim")] if ver else [])
+    else:
+        for comm, label in (("sway", "sway"), ("Hyprland", "Hyprland"), ("bspwm", "bspwm"),
+                            ("openbox", "Openbox"), ("xfwm4", "Xfwm4"), ("kwin_x11", "KWin"),
+                            ("kwin_wayland", "KWin")):
+            if comm in procs:
+                return [(label, "fg")]
+        return None
+    extras = [n for n in ("picom", "polybar") if n in procs]
+    if extras:
+        segs += [SEP, (" + ".join(extras), "dim")]
+    return segs
+
+
+def probe_theme(info: dict) -> list[Seg] | None:
+    segs = [(info["theme"].get("name") or info["theme_id"], "fg")]
+    if not info["plain"]:   # the theme's two accents
+        segs += [("  ", "fg"), ("\u25cf", "accent"), (" ", "fg"), ("\u25cf", "accent2")]
+    return segs
+
+
+def terminal_name() -> tuple[str, str | None]:
+    """(label, binary) of the terminal this runs in, by walking up the parent processes."""
+    pid, seen = os.getppid(), 0
+    while pid > 1 and seen < 40:
+        st = proc_stat(pid)
+        if st is None:
+            break
+        comm, ppid = st
+        if comm in TERMINALS:
+            return TERMINALS[comm], which(TERMINALS[comm]) if TERMINALS[comm] != "vscode" else None
+        if comm.startswith("tmux"):
+            return "tmux", which("tmux")
+        if comm in ("sshd", "sshd-session"):
+            return "ssh", None
+        if comm == "login":
+            return "tty", None
+        pid, seen = ppid, seen + 1
+    return "", None
+
+
+def probe_terminal(info: dict) -> list[Seg] | None:
+    label, binary = info["term"]
+    if not label:
+        return None
+    if label in ("ssh", "tty"):
+        return [(label, "fg")]
+    pattern = {"tmux": r"tmux (\S+)"}.get(label, r"(\d+\.\d+(?:\.\d+)?)")
+    ver = version_of(info["cache"], binary, ["-V" if label == "tmux" else "--version"], pattern)
+    return [(label, "fg")] + ([(" " + ver, "dim")] if ver else [])
+
+
+def probe_font(info: dict) -> list[Seg] | None:
+    if info["term"][0] != "alacritty":
+        return None
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    text = read(os.path.join(xdg, "alacritty", "alacritty.toml")) or \
+        read(os.path.join(SPARK, "config", "alacritty", "alacritty.toml"))
+    fam = re.search(r'family\s*=\s*"([^"]+)"', text)
+    m = re.search(r"^\[font\]\s*$(.*?)(?=^\[(?!font)|\Z)", text, re.M | re.S)
+    size = re.search(r"^\s*size\s*=\s*([0-9.]+)", m.group(1), re.M) if m else None
+    if not fam:
+        return None
+    segs = [(fam.group(1), "fg")]
+    if size:
+        try:
+            segs.append((f" {float(size.group(1)):g}", "dim"))   # 12.0 -> 12, 10 -> 10
+        except ValueError:
+            pass
+    return segs
+
+
+def probe_cpu(_: dict) -> list[Seg] | None:
+    text = read("/proc/cpuinfo")
+    groups: dict[str, list[int]] = {}
+    cpu = None
+    impl = None
+    for line in text.splitlines():
+        key, _, val = line.partition(":")
+        key, val = key.strip(), val.strip()
+        if key == "processor":
+            cpu, impl = int(val) if val.isdigit() else None, None
+        elif key == "CPU implementer":
+            impl = val
+        elif key == "CPU part" and cpu is not None:
+            try:
+                part = int(val, 16)
+            except ValueError:
+                continue
+            name = ARM_PARTS.get(part, f"Arm 0x{part:03x}") if impl in (None, "0x41") else f"0x{part:03x}"
+            groups.setdefault(name, []).append(cpu)
+    if not groups:   # x86 and friends
+        m = re.search(r"^model name\s*:\s*(.+)$", text, re.M)
+        n = len(re.findall(r"^processor\s*:", text, re.M))
+        if not m:
+            return [(f"{n} cores", "fg")] if n else None
+        name = re.sub(r"\((?:R|TM)\)|\s+CPU|\s+@.*|\s+\d+-Core Processor", "", m.group(1))
+        return [(" ".join(name.split()), "fg"), (f" \u00d7{n}" if n else "", "dim")]
+
+    def max_ghz(cpus: list[int]) -> float:
+        best = 0
+        for c in cpus:
+            try:
+                best = max(best, int(read(f"/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq") or 0))
+            except ValueError:
+                pass
+        return best / 1e6
+    ranked = sorted(groups.items(), key=lambda kv: (-max_ghz(kv[1]), kv[0]))
+    segs: list[Seg] = []
+    for i, (name, cpus) in enumerate(ranked):
+        if i:
+            segs.append((" + ", "sep"))
+        segs += [(f"{len(cpus)}\u00d7 ", "dim"), (name, "fg")]
+    top = max_ghz(ranked[0][1])
+    if top:
+        segs += [SEP, (f"{top:.1f} GHz", "dim")]
+    return segs
+
+
+def gpu_query() -> list[str]:
+    """[name, driver, cuda] from nvidia-smi (two quick calls, run in parallel)."""
+    smi = which("nvidia-smi")
+    if not smi:
+        return []
+    procs: list[subprocess.Popen] = []
+    try:
+        for argv in ([smi, "--query-gpu=name,driver_version", "--format=csv,noheader"], [smi]):
+            procs.append(subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                          stdin=subprocess.DEVNULL, text=True))
+        out_q, _ = procs[0].communicate(timeout=3)
+        out_h, _ = procs[1].communicate(timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        for proc in procs:
+            proc.kill()
+        return []
+    first = (out_q or "").strip().splitlines()
+    if procs[0].returncode != 0 or not first:
+        return []
+    name, _, driver = first[0].partition(",")
+    m = re.search(r"CUDA Version:\s*([0-9.]+)", out_h or "")
+    return [name.strip(), driver.strip(), m.group(1) if m else ""]
+
+
+def probe_gpu(info: dict) -> list[Seg] | None:
+    res = info["cache"].ttl("gpu", SLOW_TTL, gpu_query)
+    if not res or not res[0]:
+        return None
+    name, driver, cuda = (list(res) + ["", "", ""])[:3]
+    segs: list[Seg] = [(name, "fg")]
+    if driver:
+        segs += [SEP, ("driver ", "dim"), (driver, "fg")]
+    if cuda:
+        segs += [SEP, ("CUDA ", "dim"), (cuda, "fg")]
+    return segs
+
+
+def bar(frac: float, width: int = 12) -> list[Seg]:
+    """A slim usage bar: filled cells shade accent2 -> accent, the rest is a dim track."""
+    frac = min(max(frac, 0.0), 1.0)
+    full = int(round(frac * width))
+    if frac > 0 and full == 0:
+        full = 1
+    return ([("\u2501", f"grad:{i / max(width - 1, 1):.2f}") for i in range(full)]
+            + [("\u2501" * (width - full), "track")])
+
+
+def probe_memory(_: dict) -> list[Seg] | None:
+    mem = {}
+    for line in read("/proc/meminfo").splitlines():
+        k, _, v = line.partition(":")
+        if k in ("MemTotal", "MemAvailable"):
+            try:
+                mem[k] = int(v.split()[0]) * 1024
+            except (IndexError, ValueError):
+                pass
+    total = mem.get("MemTotal")
+    if not total:
+        return None
+    used = total - mem.get("MemAvailable", 0)
+    gib = 1024 ** 3
+    segs = [(f"{used / gib:.1f}", "fg"), (" / ", "sep"), (f"{total / gib:.1f} GiB", "fg")]
+    # Grace Blackwell (and Tegra) share one memory pool between the CPU and the GPU.
+    if os.uname().machine == "aarch64" and os.path.exists("/proc/driver/nvidia"):
+        segs.append((" unified", "dim"))
+    return segs + [ALIGN] + bar(used / total) + [(f" {used / total:4.0%}", "dim")]
+
+
+def probe_disk(_: dict) -> list[Seg] | None:
+    try:
+        st = os.statvfs("/")
+    except OSError:
+        return None
+    total = st.f_blocks * st.f_frsize
+    if not total:
+        return None
+    used = total - st.f_bfree * st.f_frsize
+    return ([(human_bytes(used), "fg"), (" / ", "sep"), (human_bytes(total), "fg"), ALIGN]
+            + bar(used / total) + [(f" {used / total:4.0%}", "dim")])
+
+
+def tailscale_state() -> str:
+    ts = which("tailscale")
+    if not ts:
+        return ""
+    import json
+    try:
+        return str(json.loads(run([ts, "status", "--json"], timeout=1.5) or "{}").get("BackendState") or "?")
+    except ValueError:
+        return "?"
+
+
+def iface_up(name: str) -> bool:
+    try:
+        flags = int(read(f"/sys/class/net/{name}/flags").strip() or "0", 16)
+    except ValueError:
+        return False
+    oper = read(f"/sys/class/net/{name}/operstate").strip()
+    return bool(flags & 1) and oper in ("up", "unknown")
+
+
+def probe_network(info: dict) -> list[Seg] | None:
+    items: list[tuple[str, str]] = []   # (label, state role)
+    try:
+        ifaces = sorted(os.listdir("/sys/class/net"))
+    except OSError:
+        ifaces = []
+    wifi = [i for i in ifaces if os.path.isdir(f"/sys/class/net/{i}/wireless")]
+    wired = [i for i in ifaces if i not in wifi and os.path.exists(f"/sys/class/net/{i}/device")]
+    if wifi:
+        items.append(("Wi-Fi", "ok" if any(iface_up(i) for i in wifi) else "off"))
+    if any(read(f"/sys/class/net/{i}/carrier").strip() == "1" for i in wired):
+        items.append(("Ethernet", "ok"))
+    state = info["cache"].ttl("tailscale", SLOW_TTL, tailscale_state)
+    if state:
+        items.append(("Tailscale", {"Running": "ok", "Stopped": "off"}.get(state, "warn")))
+    if "gpd0" in ifaces:
+        items.append(("VPN", "ok" if iface_up("gpd0") else "warn"))
+    elif os.path.isdir("/opt/paloaltonetworks/globalprotect"):
+        items.append(("VPN", "off"))
+    if not items:
+        items.append(("offline", "off"))
+    segs: list[Seg] = []
+    for i, (label, role) in enumerate(items):
+        if i:
+            segs.append(("   ", "fg"))
+        segs += [("\u25cf" if role != "off" else "\u25cb", role), (" " + label, "fg" if role != "off" else "dim")]
+    return segs
+
+
+ROWS = [  # key (also the label), probe, group: system / desktop / hardware, with a
+    # blank line wherever the group changes
+    ("os", probe_os, 0), ("host", probe_host, 0), ("kernel", probe_kernel, 0),
+    ("uptime", probe_uptime, 0), ("packages", probe_packages, 0),
+    ("shell", probe_shell, 1), ("wm", probe_wm, 1), ("theme", probe_theme, 1),
+    ("terminal", probe_terminal, 1), ("font", probe_font, 1),
+    ("cpu", probe_cpu, 2), ("gpu", probe_gpu, 2), ("memory", probe_memory, 2),
+    ("disk", probe_disk, 2), ("network", probe_network, 2),
+]
+
+
+# ---- colour -------------------------------------------------------------------------------
+
+def hex_rgb(h: str) -> tuple[int, int, int]:
+    h = (h or "#000000").lstrip("#")
+    try:
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    except ValueError:
+        return 0, 0, 0
+
+
+def mix(a: tuple, b: tuple, t: float) -> tuple[int, int, int]:
+    """Straight sRGB blend (for shading a colour toward light or dark)."""
+    return tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))  # type: ignore[return-value]
+
+
+def _lin(c: float) -> float:
+    c /= 255
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _gam(c: float) -> int:
+    c = 12.92 * c if c <= 0.0031308 else 1.055 * max(c, 0.0) ** (1 / 2.4) - 0.055
+    return max(0, min(255, int(round(c * 255))))
+
+
+def oklab(rgb: tuple) -> tuple[float, float, float]:
+    r, g, b = (_lin(v) for v in rgb)
+    lms = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b,
+           0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b,
+           0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    l_, m_, s_ = (max(v, 0.0) ** (1 / 3) for v in lms)
+    return (0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+            1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+            0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_)
+
+
+def from_oklab(lab: tuple) -> tuple[int, int, int]:
+    L, a, b = lab
+    l_, m_, s_ = (L + 0.3963377774 * a + 0.2158037573 * b, L - 0.1055613458 * a - 0.0638541728 * b,
+                  L - 0.0894841775 * a - 1.2914855480 * b)
+    l, m, s = l_ ** 3, m_ ** 3, s_ ** 3
+    return (_gam(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+            _gam(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+            _gam(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s))
+
+
+def blend(a: tuple, b: tuple, t: float) -> tuple[int, int, int]:
+    """Gradient step from A to B in OKLCH: the hue turns the short way round and the
+    chroma stays up, so yellow -> blue passes through green instead of grey."""
+    import math
+    la, lb = oklab(a), oklab(b)
+    ca, cb = math.hypot(la[1], la[2]), math.hypot(lb[1], lb[2])
+    ha, hb = math.atan2(la[2], la[1]), math.atan2(lb[2], lb[1])
+    if ca < 0.03:
+        ha = hb
+    if cb < 0.03:
+        hb = ha
+    dh = (hb - ha + math.pi) % (2 * math.pi) - math.pi
+    L, C, H = la[0] + (lb[0] - la[0]) * t, ca + (cb - ca) * t, ha + dh * t
+    return from_oklab((L, C * math.cos(H), C * math.sin(H)))
+
+
+class Paint:
+    """Turns roles and RGB colours into escape sequences for the chosen colour mode."""
+
+    def __init__(self, theme: dict[str, str], mode: str) -> None:
+        self.mode = mode           # "none" | "16" | "true"
+        self.t = theme
+        self.ansi = [hex_rgb(theme.get(f"color{i}", "#000000")) for i in range(16)]
+        self.fixed: dict[tuple, int] = {}
+        if mode == "16":
+            # accent and accent2 must stay two different slots (the mark is two-toned):
+            # the one further from its nearest slot moves to its next best.
+            a, b = self.rgb("accent"), self.rgb("accent2")
+            sa, sb = self.nearest(a), self.nearest(b)
+            if sa % 8 == sb % 8 and a != b:
+                if self._dist(a, sa) > self._dist(b, sb):
+                    sa = self.nearest(a, avoid=(sb,))
+                else:
+                    sb = self.nearest(b, avoid=(sa,))
+            self.fixed = {a: sa, b: sb}
+
+    def _dist(self, rgb: tuple, slot: int) -> float:
+        x, y = oklab(rgb), oklab(self.ansi[slot])
+        return sum((x[k] - y[k]) ** 2 for k in range(3))
+
+    def rgb(self, key: str) -> tuple[int, int, int]:
+        return hex_rgb(self.t.get(key) or FALLBACK.get(key, "#888888"))
+
+    def nearest(self, rgb: tuple, avoid: tuple = ()) -> int:
+        """The ANSI slot closest to RGB in OKLab. A coloured target only considers the
+        coloured slots (1-6, 9-14), so a lilac accent lands on magenta, not on grey.
+        Slots in AVOID (and their bright/normal twins) are skipped."""
+        lab = oklab(rgb)
+        chromatic = (lab[1] ** 2 + lab[2] ** 2) ** 0.5 > 0.04
+        slots = [1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14] if chromatic else list(range(16))
+        twins = {i for a in avoid for i in (a, a ^ 8)}
+        slots = [i for i in slots if i not in twins] or slots
+        best, idx = None, 7
+        for i in slots:
+            c = oklab(self.ansi[i])
+            d = (lab[0] - c[0]) ** 2 + (lab[1] - c[1]) ** 2 + (lab[2] - c[2]) ** 2
+            if best is None or d < best:
+                best, idx = d, i
+        return idx
+
+    def fg(self, rgb: tuple) -> str:
+        if self.mode == "none":
+            return ""
+        if self.mode == "true":
+            return f"\x1b[38;2;{rgb[0]};{rgb[1]};{rgb[2]}m"
+        i = self.fixed.get(rgb)
+        if i is None:
+            i = self.nearest(rgb)
+        return f"\x1b[{30 + i if i < 8 else 82 + i}m"
+
+    def bg(self, rgb: tuple) -> str:
+        if self.mode == "none":
+            return ""
+        if self.mode == "true":
+            return f"\x1b[48;2;{rgb[0]};{rgb[1]};{rgb[2]}m"
+        i = self.nearest(rgb)
+        return f"\x1b[{40 + i if i < 8 else 92 + i}m"
+
+    KEYS = {"ok": "ok", "warn": "warn", "accent": "accent", "accent2": "accent2", "label": "accent",
+            "icon": "accent2", "user": "accent", "host": "accent2", "dim": "fg_dim", "sep": "muted",
+            "off": "muted", "track": "bg_hl"}
+
+    def role(self, role: str) -> str:
+        if self.mode == "none":
+            return ""
+        if self.mode == "16":
+            # each role starts from a reset, so a faint or bold attribute never leaks on
+            if role in ("fg", "align"):
+                return "\x1b[0m"
+            if role in ("sep", "track", "off"):
+                return "\x1b[0;90m"
+            if role == "dim":
+                return "\x1b[0;2m"
+            key = "accent2" if role.startswith("grad:") else self.KEYS.get(role, "fg")
+            return "\x1b[0m" + self.fg(self.rgb(key))
+        if role.startswith("grad:"):
+            return self.fg(blend(self.rgb("accent2"), self.rgb("accent"), float(role[5:])))
+        return self.fg(self.rgb(self.KEYS.get(role, "fg")))
+
+    @property
+    def reset(self) -> str:
+        return "" if self.mode == "none" else "\x1b[0m"
+
+    @property
+    def bold(self) -> str:
+        return "" if self.mode == "none" else "\x1b[1m"
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def width(s: str) -> int:
+    return len(ANSI_RE.sub("", s))
+
+
+# ---- the mark -----------------------------------------------------------------------------
+
+def _inside(px: float, py: float, poly: list[tuple[float, float]]) -> bool:
+    c = False
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        if (y1 > py) != (y2 > py) and px < x1 + (py - y1) * (x2 - x1) / (y2 - y1):
+            c = not c
+    return c
+
+
+def coverage() -> list[list[float]]:
+    ss = 4
+    cov = []
+    for y in range(MARK_H):
+        row = []
+        for x in range(MARK_W):
+            hits = sum(_inside(x + (sx + .5) / ss, y + (sy + .5) / ss, BOLT)
+                       for sy in range(ss) for sx in range(ss))
+            row.append(hits / (ss * ss))
+        cov.append(row)
+    return cov
+
+
+def mark_lines(p: Paint) -> list[str]:
+    cov = coverage()
+    top, bot = p.rgb("accent"), p.rgb("accent2")
+
+    light, dark = p.rgb("fg"), p.rgb("bg")
+
+    def filled(x: int, y: int) -> bool:
+        return 0 <= x < MARK_W and 0 <= y < MARK_H and cov[y][x] >= 0.5
+
+    def colour(x: int, y: int) -> tuple | None:
+        if not filled(x, y):
+            return None
+        if p.mode == "true":
+            # diagonal gradient: accent at the top right, accent2 at the bottom left
+            t = min(max((y / MARK_H) * 0.85 + (1 - x / MARK_W) * 0.3 - 0.12, 0.0), 1.0)
+            c = blend(top, bot, t)
+            # a bevel: lit from the top left, a soft shade on the lower right edges
+            if not filled(x - 1, y) or not filled(x, y - 1):
+                return mix(c, light, 0.3)
+            if not filled(x + 1, y) or not filled(x, y + 1):
+                return mix(c, dark, 0.16)
+            return c
+        return top if y < 16 else bot   # 16 colours: two tones, split on a text row
+
+    lines = []
+    for y in range(0, MARK_H, 2):
+        out = []
+        for x in range(MARK_W):
+            if (y // 2, x) in SPARKS:   # nf-md star-four-points
+                out.append(p.role(SPARKS[(y // 2, x)]) + "\U000f0ae2" + p.reset)
+                continue
+            a, b = colour(x, y), colour(x, y + 1)
+            if a is None and b is None:
+                out.append(" ")
+            elif b is None:
+                out.append(p.fg(a) + "\u2580" + p.reset)
+            elif a is None:
+                out.append(p.fg(b) + "\u2584" + p.reset)
+            elif a == b or p.mode != "true":
+                out.append(p.fg(a) + "\u2588" + p.reset)
+            else:
+                out.append(p.fg(a) + p.bg(b) + "\u2580" + p.reset)
+        lines.append("".join(out))
+    return lines
+
+
+# ---- layout -------------------------------------------------------------------------------
+
+def gather(theme_id: str, theme: dict[str, str], plain: bool) -> list[tuple[str, int, list[Seg]]]:
+    """(key, group, segments) of every row whose probe found something."""
+    cache = Cache()
+    info = {"cache": cache, "theme": theme, "theme_id": theme_id, "os": os_release(),
+            "procs": my_processes(), "term": terminal_name(), "plain": plain}
+    rows = []
+    for key, probe, group in ROWS:
+        try:
+            segs = probe(info)
+        except Exception:   # a probe must never break the fetch  # noqa: BLE001
+            segs = None
+        if segs:
+            rows.append((key, group, segs))
+    cache.save()
+    return rows
+
+
+def info_lines(rows, p: Paint, plain: bool, maxw: int) -> list[str]:
+    try:
+        import pwd
+        user = pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, KeyError):
+        user = os.environ.get("USER", "user")
+    host = socket.gethostname().split(".")[0]
+    lead = "" if plain else "   "      # icon + 2 spaces
+    head = (p.role("user") + p.bold + user + p.reset + p.role("sep") + "@" + p.reset
+            + p.role("host") + p.bold + host + p.reset)
+    lines = [lead and (" " * len(lead)) + head or head]
+    rule_w = len(user) + 1 + len(host)
+    if p.mode == "true":
+        a, b = p.rgb("accent"), p.rgb("accent2")
+        rule = "".join(p.fg(blend(a, b, i / max(rule_w - 1, 1))) + "\u2500" for i in range(rule_w)) + p.reset
+    else:
+        rule = p.role("sep") + ("-" if plain else "\u2500") * rule_w + p.reset
+    lines.append((" " * len(lead)) + rule)
+    ubuntu = os_release().get("ID") == "ubuntu"
+
+    def before_align(segs: list[Seg]) -> int:
+        n = 0
+        for seg, role in segs:
+            if role == "align":
+                return n
+            n += len(seg)
+        return -1
+    align_at = max((before_align(s) for _, _, s in rows), default=-1) + len(ALIGN[0])
+    group = rows[0][1] if rows else 0
+    for key, row_group, segs in rows:
+        if row_group != group and not plain:
+            lines.append("")
+        group = row_group
+        prefix = ""
+        if not plain:
+            icon = ICON["linux"] if key == "os" and not ubuntu else ICON.get(key, " ")
+            prefix = p.role("icon") + icon + "  " + p.reset
+        text = prefix + p.role("label") + key.ljust(LABEL_W) + p.reset
+        room = maxw - width(text)
+        body = ""
+        used = 0
+        for seg, role in segs:
+            if room <= 0:
+                break
+            if role == "align":
+                seg = " " * max(align_at - used, 1)
+            if len(seg) > room:
+                seg = seg[:max(room - 1, 0)] + "\u2026"
+            body += p.role(role) + seg
+            room -= len(seg)
+            used += len(seg)
+        lines.append(text + body + p.reset)
+    if not plain and p.mode != "none":
+        lines.append("")
+        lines.append(" " * len(lead) + swatches(p))
+    return lines
+
+
+def swatches(p: Paint) -> str:
+    """The terminal's 16 colours: normal on the top half of each cell, bright below."""
+    cells = []
+    for i in range(8):
+        fg = f"\x1b[{30 + i}m"
+        bg = f"\x1b[{100 + i}m"
+        cells.append(fg + bg + "\u2580\u2580\u2580" + p.reset)
+    return " ".join(cells)
+
+
+def compose(args: dict, cols: int | None) -> list[str]:
+    conf = sparklib.load_conf()
+    theme_id = args.get("theme") or conf.get("THEME") or "midnight"
+    try:
+        theme = sparklib.load_theme(theme_id)
+    except OSError:
+        theme = dict(FALLBACK)
+    plain = args["plain"]
+    mode = "none" if plain else colour_mode()
+    p = Paint(theme, mode)
+    rows = gather(theme_id, theme, plain or mode == "none")
+    maxw = cols if cols else 1000
+    show_logo = not plain and not args["no_logo"]
+    logo = mark_lines(p) if show_logo else []
+    info = info_lines(rows, p, plain, 1000)
+    info_w = max((width(s) for s in info), default=0)
+    if logo and MARK_W + GAP + info_w > maxw:
+        logo = []    # too narrow: drop the mark before cutting any value
+    if not logo:
+        if info_w > maxw:
+            info = info_lines(rows, p, plain, maxw)
+        return info
+    # centre the mark against the info column
+    h = max(len(logo), len(info))
+    top = (h - len(logo)) // 2
+    logo = [""] * top + logo + [""] * (h - len(logo) - top)
+    info = info + [""] * (h - len(info))
+    return [(lg + " " * (MARK_W - width(lg)) + " " * GAP + inf).rstrip() if inf else lg.rstrip()
+            for lg, inf in zip(logo, info)]
+
+
+def colour_mode() -> str:
+    if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
+        return "none"
+    if os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit"):
+        return "true"
+    return "16"
+
+
+def terminal_size() -> tuple[int, int] | None:
+    try:
+        sz = os.get_terminal_size(sys.stdout.fileno())
+        return sz.columns, sz.lines
+    except OSError:
+        return None
+
+
+def centred(lines: list[str], cols: int, rows: int) -> str:
+    """LINES centred in a COLS x ROWS terminal; a block taller than ROWS keeps its top
+    ROWS - 1 lines, so nothing ever scrolls the screen."""
+    lines = lines[:max(rows - 1, 1)]
+    w = max((width(s) for s in lines), default=0)
+    left = " " * max((cols - w) // 2, 0)
+    top = max((rows - len(lines)) // 2, 0)
+    return "\n" * top + "\n".join(left + s if s else s for s in lines)
+
+
+def hold(args: dict) -> int:
+    """Centre the fetch, keep it up to date, and wait for q / Esc / Enter."""
+    import select
+    import termios
+    import tty
+    out = sys.stdout
+    fd = sys.stdin.fileno() if sys.stdin.isatty() else None
+    old = termios.tcgetattr(fd) if fd is not None else None
+    resized = [True]
+
+    def on_winch(*_):
+        resized[0] = True
+    signal.signal(signal.SIGWINCH, on_winch)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
+    try:
+        if fd is not None:
+            tty.setcbreak(fd)
+        out.write("\x1b[?1049h\x1b[?25l")   # alternate screen, hidden cursor
+        last = 0.0
+        while True:
+            now = time.time()
+            if resized[0] or now - last > 30:
+                resized[0] = False
+                last = now
+                size = terminal_size() or (100, 30)
+                out.write("\x1b[H\x1b[2J" + centred(compose(args, size[0]), *size))
+                out.flush()
+            if fd is None:
+                time.sleep(0.25)
+                continue
+            ready, _, _ = select.select([fd], [], [], 0.25)
+            if ready:
+                key = os.read(fd, 16)
+                if not key or key[:1] in (b"q", b"Q", b"\x1b", b"\r", b"\n", b"\x03", b"\x04"):
+                    return 0
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        out.write("\x1b[?25h\x1b[?1049l")
+        out.flush()
+        if old is not None:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def main(argv: list[str]) -> int:
+    args = {"plain": False, "no_logo": False, "center": False, "hold": False, "size": False, "theme": None}
+    it = iter(argv)
+    for a in it:
+        if a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        if a == "--plain":
+            args["plain"] = True
+        elif a == "--no-logo":
+            args["no_logo"] = True
+        elif a == "--center":
+            args["center"] = True
+        elif a == "--hold":
+            args["hold"] = True
+        elif a == "--size":
+            args["size"] = True
+        elif a == "--theme":
+            args["theme"] = next(it, None)
+        else:
+            print(f"spark-fetch: unknown option '{a}' (see spark-fetch -h)", file=sys.stderr)
+            return 2
+    if args["theme"] and args["theme"] not in sparklib.theme_names():
+        print(f"spark-fetch: no theme '{args['theme']}'", file=sys.stderr)
+        return 2
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    if args["size"]:
+        # Run from a launcher, this does not see the terminal it will size, whose own
+        # rows (terminal, font) are missing here: hence the extra rows.
+        lines = compose(args, None)
+        print(max((width(s) for s in lines), default=0) + 4, len(lines) + 4)
+        return 0
+    if args["hold"]:
+        return hold(args)
+    if not sys.stdout.isatty():
+        args["plain"] = True   # into a pipe or a file: plain text, like --plain
+    size = terminal_size() if sys.stdout.isatty() else None
+    lines = compose(args, size[0] if size else None)
+    text = centred(lines, *size) if args["center"] and size else "\n".join(lines)
+    sys.stdout.write(text + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

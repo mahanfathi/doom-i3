@@ -1,0 +1,25 @@
+/* mark.rasi: the one-key prompt of `spark-mark set` and `spark-mark swap` (Super+m and
+ * Super+Shift+m, vim's m{a-z}), on top of menu.rasi. spark-mark feeds the letters a-z as
+ * rows of a hidden list; with -matching prefix and -auto-select the first key press
+ * leaves one row and rofi returns it at once, so the window is only the input bar and a
+ * footer of hints (-mesg: the keys and the marks already in use). It replaces i3-input's
+ * stock black box with its pure red frame, which no theme reaches.
+ * The swap prompt swaps the glyph: -theme-str 'textbox-prompt-icon { content: "󰓡"; }' */
+
+@import "menu.rasi"
+
+window {
+    width: 600px;
+}
+
+listview {
+    enabled: false;   /* the rows exist only to be matched */
+}
+
+textbox-prompt-icon {
+    content: "󰃀";   /* bookmark */
+}
+
+entry {
+    placeholder: "press a letter";
+}

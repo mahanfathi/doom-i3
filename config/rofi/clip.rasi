@@ -1,0 +1,36 @@
+/* clip.rasi: clipboard history (bin/spark-clip, Super+c), CopyQ's items as vim-style
+ * registers, on top of spark.rasi. Wide and text-only: every row is one item (a dim
+ * register number, then the text with newlines shown as ⏎), and the footer lists the
+ * keys. It hangs from the top like the palette and is only as tall as the history: a
+ * fresh login's two items make a small card, not a 12-row frame around an empty band,
+ * and the input bar never moves while filtering shrinks the list. */
+
+@import "spark.rasi"
+
+window {
+    location: north;
+    anchor:   north;
+    y-offset: 16%;
+    width:    960px;
+}
+
+listview {
+    lines:        12;      /* at most; fewer items make a shorter window */
+    fixed-height: false;
+}
+
+element {
+    children: [ element-text ];   /* no icons: the content is the point */
+}
+
+element-text {
+    font: "JetBrainsMono Nerd Font Mono,Noto Sans CJK JP 12";   /* Regular weight reads better for content */
+}
+
+textbox-prompt-icon {
+    content: "󰅌";   /* clipboard */
+}
+
+entry {
+    placeholder: "Search clipboard history…";
+}

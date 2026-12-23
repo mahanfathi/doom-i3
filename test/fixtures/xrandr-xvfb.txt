@@ -1,0 +1,3 @@
+Screen 0: minimum 1 x 1, current 3440 x 1440, maximum 3440 x 1440
+screen connected 3440x1440+0+0 0mm x 0mm
+   3440x1440      0.00*

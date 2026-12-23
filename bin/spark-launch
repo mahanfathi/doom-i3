@@ -1,0 +1,352 @@
+#!/usr/bin/env bash
+# spark-launch: the one "open X" entry point behind the keys, open mode, the palette and the
+# bar. A missing app gets a single notification naming its apt package, never an error loop.
+SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
+# shellcheck source=../lib/spark.sh
+. "$SPARK/lib/spark.sh"
+set -u -o pipefail
+
+usage() {
+  cat <<'EOF'
+usage: spark-launch TARGET [ARGS]
+
+  terminal             a new terminal
+  terminal-here        a terminal in the focused window's directory
+  browser [URL]        the default browser
+  files | files-gui    ranger in a terminal | nautilus
+  editor [FILE]        $EDITOR (vim) in a terminal
+  monitor | gpu        btop | nvtop (else watch nvidia-smi), floating
+  claude | dashboard   Claude desktop | DGX Dashboard (http://localhost:11000)
+  settings | audio     GNOME Settings | pavucontrol
+  network | display    nmtui (floating) | arandr
+  vpn-status           spark-vpn status (read-only, floating)
+  tailscale-status     tailscale status (floating)
+  visualizer           cava, the audio visualizer (theme colours)
+  fetch                spark-fetch: system info in a floating card
+  showcase             spark-showcase: a screenshot layout on a free workspace
+  edit-config NAME     open a repo file in $EDITOR; NAME is one of
+                       i3 polybar picom alacritty rofi dunst vim tmux spark keys readme
+  force-kill           kill -9 the focused window's process
+EOF
+}
+
+# --- helpers ---------------------------------------------------------------------------
+spawn() { setsid -f "$@" >/dev/null 2>&1 </dev/null; }
+
+esc() {  # esc TEXT → TEXT safe for dunst's Pango markup
+  # Quoted replacements: bash 5.2's patsub_replacement would expand a bare & to the match.
+  local s="${1//&/"&amp;"}"
+  s="${s//</"&lt;"}"
+  printf '%s' "${s//>/"&gt;"}"
+}
+
+missing() {  # missing WHAT PACKAGE → one notification naming the apt package; returns 1
+  spark_notify -i dialog-warning "$1 is not installed" "Install it with: sudo apt install $2"
+  spark_log "$1 missing (apt package $2)"
+  return 1
+}
+
+need() {  # need CMD [PACKAGE] → true if CMD exists, else notify and fail
+  have "$1" || missing "$1" "${2:-$1}"
+}
+
+term() {  # term [spark_term options] [-- CMD...] → a terminal: spark_term, which falls back to
+  # x-terminal-emulator (with a notification) when alacritty is missing or cannot start
+  spark_term "$@"
+}
+
+term_app() {  # term_app [spark_term options] -- CMD... → like term, but a failing CMD keeps its window
+  local opts=()
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do opts+=("$1"); shift; done
+  [ $# -gt 0 ] && shift
+  # Hold the window when the app fails or quits within ~2 s: a monitor that exits that fast
+  # is reporting a problem (nvtop says "No GPU to monitor." and exits 0).
+  # shellcheck disable=SC2016  # expanded by the inner bash
+  term "${opts[@]}" -- bash -c 'start=$SECONDS; "$@"; rc=$?
+    if [ "$rc" -ne 0 ] || [ $((SECONDS - start)) -lt 2 ]; then
+      printf "\n\033[2m[%s exited with status %s, press any key]\033[0m" "$1" "$rc"; read -rsn1
+    fi' spark-app "$@"
+}
+
+desktop_file() {  # desktop_file ID → path of ID.desktop in the XDG application dirs
+  local id="${1%.desktop}.desktop" d dirs
+  IFS=: read -ra dirs <<<"${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+  for d in "${dirs[@]}"; do
+    [ -r "$d/applications/$id" ] && { printf '%s\n' "$d/applications/$id"; return 0; }
+  done
+  return 1
+}
+
+launch_desktop() {  # launch_desktop ID [URI...] → start an app by desktop id (gtk-launch, gio, dex)
+  local id="${1%.desktop}" path
+  shift
+  if have gtk-launch && setsid -w gtk-launch "$id" "$@" >/dev/null 2>&1 </dev/null; then
+    return 0
+  fi
+  path=$(desktop_file "$id") || return 1
+  if have gio && setsid -w gio launch "$path" "$@" >/dev/null 2>&1 </dev/null; then
+    return 0
+  fi
+  if [ $# -eq 0 ] && have dex; then   # dex cannot pass URIs
+    spawn dex "$path"
+    return 0
+  fi
+  return 1
+}
+
+open_browser() {  # open_browser [URL] → the default browser, then sensible fallbacks
+  local id="" b
+  have xdg-settings && id=$(xdg-settings get default-web-browser 2>/dev/null)
+  [ -n "$id" ] && launch_desktop "$id" "$@" && return 0
+  [ "$id" != google-chrome.desktop ] && launch_desktop google-chrome "$@" && return 0
+  if [ $# -gt 0 ] && have xdg-open; then
+    spawn xdg-open "$1"
+    return 0
+  fi
+  for b in google-chrome google-chrome-stable chromium chromium-browser firefox x-www-browser; do
+    if have "$b"; then
+      spawn "$b" "$@"
+      return 0
+    fi
+  done
+  spark_notify -i dialog-warning "No web browser found" "Install Google Chrome or Firefox."
+  return 1
+}
+
+open_editor() {  # open_editor TITLE CWD [FILE...] → ${EDITOR:-vim} in a terminal
+  local title="$1" cwd="$2" ed=() e
+  shift 2
+  read -ra ed <<<"${EDITOR:-vim}"
+  if [ ${#ed[@]} -eq 0 ] || ! have "${ed[0]}"; then
+    ed=()
+    for e in vim vi nano; do
+      if have "$e"; then ed=("$e"); break; fi
+    done
+  fi
+  [ ${#ed[@]} -gt 0 ] || { missing vim vim; return 1; }
+  term --title "$title" --cwd "$cwd" -- "${ed[@]}" "$@"
+}
+
+edit_config() {  # edit_config NAME → the repo file behind NAME in $EDITOR
+  local name="${1:-}" files=()
+  case "$name" in
+    i3)        files=("$SPARK/config/i3/config") ;;
+    polybar)   files=("$SPARK/config/polybar/config.ini") ;;
+    # config/picom/picom.conf is generated from the template; animations.conf is static
+    # (picom reloads it when it is saved)
+    picom)     files=("$SPARK/templates/picom.conf" "$SPARK/config/picom/animations.conf") ;;
+    alacritty) files=("$SPARK/config/alacritty/alacritty.toml") ;;
+    # the options, then the shared menu look (spark.rasi) and the launcher's own
+    rofi)      files=("$SPARK/config/rofi/config.rasi" "$SPARK/config/rofi/spark.rasi"
+                      "$SPARK/config/rofi/launcher.rasi") ;;
+    dunst)     files=("$SPARK/templates/dunstrc") ;;   # config/dunst/dunstrc is generated from it
+    # the vimrc and the colorscheme's template (config/vim/colors/spark.vim is generated)
+    vim)       files=("$SPARK/config/vim/vimrc" "$SPARK/templates/vim-colors.vim") ;;
+    # your own tmux config, then the theme's template (config/tmux/spark-theme.conf is generated)
+    tmux)      files=("$SPARK/templates/tmux-theme.conf")
+               if [ -f "$HOME/.tmux.conf" ]; then files=("$HOME/.tmux.conf" "${files[@]}")
+               elif [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/tmux/tmux.conf" ]; then
+                 files=("${XDG_CONFIG_HOME:-$HOME/.config}/tmux/tmux.conf" "${files[@]}"); fi ;;
+    spark)     files=("$SPARK/spark.conf") ;;
+    keys)      files=("$SPARK"/cheatsheets/*.tsv)        # the static cheatsheet pages
+               [ -e "${files[0]}" ] || files=("$SPARK/cheatsheets") ;;
+    readme)    files=("$SPARK/README.md") ;;
+    *)
+      echo "spark-launch: edit-config NAME, where NAME is one of: i3 polybar picom alacritty rofi dunst vim tmux spark keys readme" >&2
+      return 2 ;;
+  esac
+  open_editor "edit: $name" "$SPARK" "${files[@]}"
+}
+
+# --- the system-info card ------------------------------------------------------------------
+fetch_card() {  # spark-fetch --hold in a floating terminal sized to fit it (i3 rule: instance spark-fetch)
+  local term_cmd="${TERMINAL_CMD:-alacritty}" cols=96 rows=26 size c r
+  have "$term_cmd" || { missing "$term_cmd" alacritty; return 1; }
+  # `spark-fetch --size` prints "COLUMNS ROWS" (with a margin) for this machine's info
+  if size=$("$SPARK/bin/spark-fetch" --size 2>/dev/null) && read -r c r <<<"$size" &&
+     [[ "$c" =~ ^[0-9]+$ && "$r" =~ ^[0-9]+$ ]]; then
+    cols=$c rows=$r
+  fi
+  spawn "$term_cmd" --class spark-fetch,spark-fetch --title spark-fetch \
+    -o "window.dimensions.columns=$cols" -o "window.dimensions.lines=$rows" \
+    -e "$SPARK/bin/spark-fetch" --hold
+}
+
+# --- terminal-here -----------------------------------------------------------------------
+SHELLS=" bash zsh fish dash sh ksh mksh tcsh csh nu xonsh elvish ash yash "
+TERMINALS=" alacritty xterm uxterm urxvt rxvt kitty wezterm-gui foot st gnome-terminal-server konsole xfce4-terminal tilix terminator lxterminal qterminal sakura terminology "
+
+exe_name() {  # exe_name PID → basename of the process's executable
+  local exe
+  exe=$(readlink "/proc/$1/exe" 2>/dev/null) || return 1
+  exe="${exe% (deleted)}"
+  printf '%s\n' "${exe##*/}"
+}
+
+descendants() {  # descendants PID → "depth pid" of every descendant, deepest (then newest) first
+  ps -e -o pid=,ppid= 2>/dev/null | awk -v root="$1" '
+    { kids[$2] = kids[$2] " " $1 }
+    END {
+      n = 1; q[1] = root; d[root] = 0
+      for (i = 1; i <= n; i++) {
+        m = split(kids[q[i]], k, " ")
+        for (j = 1; j <= m; j++) { q[++n] = k[j]; d[k[j]] = d[q[i]] + 1; print d[k[j]], k[j] }
+      }
+    }' | sort -k1,1nr -k2,2nr
+}
+
+is_prompt_shell() {  # is_prompt_shell PID → a shell sitting at a prompt (not running `-c` or a script)
+  local name a args=()
+  name=$(exe_name "$1") || return 1
+  [[ "$SHELLS" == *" $name "* ]] || return 1
+  mapfile -d '' -t args <"/proc/$1/cmdline" 2>/dev/null || return 1
+  for a in "${args[@]:1}"; do
+    case "$a" in
+      -c|-*c) return 1 ;;   # bash -c '...' wrappers (spark_term --hold, term_app)
+      -*) ;;
+      *) return 1 ;;        # a script file argument
+    esac
+  done
+  return 0
+}
+
+tmux_pane_dir() {  # tmux_pane_dir PID → current path of the pane that tmux client is showing
+  local tty a sock=() args=()
+  have tmux || return 1
+  tty=$(readlink "/proc/$1/fd/0" 2>/dev/null) || return 1
+  case "$tty" in /dev/pts/*|/dev/tty*) ;; *) return 1 ;; esac
+  mapfile -d '' -t args <"/proc/$1/cmdline" 2>/dev/null
+  for ((a = 1; a < ${#args[@]} - 1; a++)); do   # honour `tmux -L name` / `tmux -S path`
+    case "${args[a]}" in -L|-S) sock=("${args[a]}" "${args[a + 1]}") ;; esac
+  done
+  tmux "${sock[@]}" display-message -p -c "$tty" '#{pane_current_path}' 2>/dev/null
+}
+
+here_dir() {  # here_dir → the focused window's working directory, else $HOME
+  local pid="" depth p name dir deepest=""
+  have xdotool && pid=$(xdotool getactivewindow getwindowpid 2>/dev/null)
+  if [ -n "$pid" ] && [ -d "/proc/$pid" ]; then
+    while read -r depth p; do
+      [ -n "$depth" ] || continue
+      name=$(exe_name "$p") || continue
+      if [ "$name" = tmux ] && dir=$(tmux_pane_dir "$p") && [ -d "$dir" ]; then
+        printf '%s\n' "$dir"; return
+      fi
+      if is_prompt_shell "$p" && dir=$(readlink "/proc/$p/cwd" 2>/dev/null) && [ -d "$dir" ]; then
+        printf '%s\n' "$dir"; return
+      fi
+      [ -n "$deepest" ] || deepest=$p
+    done < <(descendants "$pid")
+    # No shell at a prompt: inside a terminal the deepest process is the TUI in front
+    # (ranger and friends chdir as you browse); for other apps use the app's own cwd.
+    if [ -n "$deepest" ] && [[ "$TERMINALS" == *" $(exe_name "$pid") "* ]] &&
+       dir=$(readlink "/proc/$deepest/cwd" 2>/dev/null) && [ -d "$dir" ]; then
+      printf '%s\n' "$dir"; return
+    fi
+    if dir=$(readlink "/proc/$pid/cwd" 2>/dev/null) && [ -d "$dir" ]; then
+      printf '%s\n' "$dir"; return
+    fi
+  fi
+  printf '%s\n' "$HOME"
+}
+
+# --- force-kill --------------------------------------------------------------------------
+SESSION_PROCS=" i3 Xorg X Xwayland gdm-x-session gdm-wayland-session spark-session spark-i3-session gnome-session gnome-session-binary systemd dbus-daemon dbus-broker "
+
+ancestor_of_self() {  # ancestor_of_self PID → true if PID is this script or one of its parents
+  local p=$$
+  while [ -n "$p" ] && [ "$p" -gt 1 ]; do
+    [ "$p" = "$1" ] && return 0
+    p=$(awk '/^PPid:/ { print $2 }' "/proc/$p/status" 2>/dev/null)
+  done
+  return 1
+}
+
+force_kill() {
+  local wid="" pid="" host name owner title
+  need xdotool || return 1
+  wid=$(xdotool getactivewindow 2>/dev/null)
+  if [ -z "$wid" ]; then
+    spark_notify -u low "Nothing to kill" "No window has focus."
+    return 1
+  fi
+  title=$(xdotool getwindowname "$wid" 2>/dev/null)
+  pid=$(xdotool getwindowpid "$wid" 2>/dev/null)
+  # _NET_WM_PID only means something on this host: an `ssh -X` window carries a remote PID.
+  host=$(xprop -id "$wid" WM_CLIENT_MACHINE 2>/dev/null | sed -n 's/^.*= "\(.*\)"$/\1/p')
+  if [ -n "$host" ] && [ "$host" != "$(uname -n)" ]; then pid=""; fi
+  if [ -z "$pid" ]; then
+    # No usable PID: make the X server drop the client instead (what xkill does).
+    if have xkill && xkill -id "$wid" >/dev/null 2>&1; then
+      spark_notify -i process-stop "Disconnected $(esc "${title:-window}")" "It had no local PID, so its X connection was closed."
+      spark_log "force-kill: xkill window $wid ($title)"
+      return 0
+    fi
+    spark_notify -u critical "Cannot force-kill" "The focused window has no local PID."
+    return 1
+  fi
+  name=$(ps -o comm= -p "$pid" 2>/dev/null)
+  owner=$(ps -o uid= -p "$pid" 2>/dev/null)
+  owner="${owner// /}"
+  if [ -z "$name" ]; then
+    spark_notify -u low "Nothing to kill" "PID $pid has already exited."
+    return 1
+  fi
+  if [ "$pid" -le 1 ] || [ "$owner" != "$(id -u)" ] || [[ "$SESSION_PROCS" == *" $name "* ]] || ancestor_of_self "$pid"; then
+    spark_notify -i dialog-warning "Refusing to kill $(esc "$name")" "PID $pid is part of the session or not yours. Super+Q closes the window politely."
+    spark_log "force-kill refused: pid $pid ($name)"
+    return 1
+  fi
+  if kill -9 "$pid" 2>/dev/null; then
+    spark_notify -i process-stop "Killed $(esc "$name") (PID $pid)" "$(esc "$title")"
+    spark_log "force-kill: pid $pid ($name) $title"
+  else
+    spark_notify -u critical "Could not kill $(esc "$name")" "kill -9 $pid failed."
+    return 1
+  fi
+}
+
+# --- targets -----------------------------------------------------------------------------
+main() {
+  local target="${1:-}" vpn="$HOME/.local/bin/spark-vpn"
+  [ $# -gt 0 ] && shift
+  case "$target" in
+    -h|--help|help) usage ;;
+    terminal)       term ;;
+    terminal-here)  term --cwd "$(here_dir)" ;;
+    browser)        open_browser "$@" ;;
+    files)          need ranger && term --title ranger -- ranger ;;
+    files-gui)      need nautilus && spawn nautilus --new-window ;;
+    editor)         open_editor "${EDITOR:-vim}" "$HOME" "$@" ;;
+    monitor)        need btop && term_app --float --title btop -- btop ;;
+    gpu)
+      if have nvtop; then term_app --float --title nvtop -- nvtop
+      elif have nvidia-smi; then term_app --float --title nvidia-smi -- watch -n1 nvidia-smi
+      else missing nvtop nvtop
+      fi ;;
+    claude)
+      launch_desktop com.anthropic.Claude ||
+        spark_notify -i dialog-warning "Claude desktop not found" "No com.anthropic.Claude.desktop in the application directories." ;;
+    dashboard)      open_browser http://localhost:11000 ;;
+    settings)       need gnome-control-center && spawn env XDG_CURRENT_DESKTOP=GNOME gnome-control-center ;;
+    audio)          need pavucontrol && spawn pavucontrol ;;
+    network)        need nmtui network-manager && term_app --float --title nmtui -- nmtui ;;
+    display)        need arandr && spawn arandr ;;
+    vpn-status)
+      if [ -x "$vpn" ]; then term --float --hold --title "VPN status" -- "$vpn"
+      else spark_notify -i dialog-warning "spark-vpn not found" "Expected it at ~/.local/bin/spark-vpn."
+      fi ;;
+    tailscale-status) need tailscale && term --float --hold --title "Tailscale" -- tailscale status ;;
+    # term_app keeps the window open when cava stops at once (no sound server), so the
+    # reason stays readable
+    visualizer)     need cava && term_app --title cava -- cava ;;
+    fetch)          fetch_card ;;
+    showcase)       spawn "$SPARK/bin/spark-showcase" ;;
+    edit-config)    edit_config "$@" ;;
+    force-kill)     force_kill ;;
+    "")             usage >&2; return 2 ;;
+    *)              echo "spark-launch: unknown target '$target'" >&2; usage >&2; return 2 ;;
+  esac
+}
+
+main "$@"

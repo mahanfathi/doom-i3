@@ -1,0 +1,260 @@
+/* spark.rasi: the shared look of every spark-desktop menu (rofi 1.7.5).
+ *
+ * config.rasi loads launcher.rasi (drun, run, window), which builds on this file; every
+ * other menu passes -theme NAME.rasi, and NAME.rasi starts with @import "spark.rasi"
+ * and overrides only what differs. Colours come from colors.rasi, which
+ * `spark-theme render` writes from templates/rofi-colors.rasi, so every theme restyles
+ * every menu.
+ *
+ * ┌─ Family tokens (v2): follow these in any new menu (themes.rasi, wallpaper.rasi) ───┐
+ * │ import   @import "spark.rasi" as the first statement. It is resolved next to your  │
+ * │          file (works through the ~/.config/rofi link and in the repo copy) and     │
+ * │          brings colors.rasi with it. The window here is one column (mainbox);      │
+ * │          launcher.rasi shows how to add the image panel beside it.                 │
+ * │ colours  variables only, never a literal: @bg @bg-dark @bg-alt @bg-hl @border-col  │
+ * │          @fg @fg-dim @muted @accent @accent2 @on-accent @urgent @warn @ok @info    │
+ * │          @bg-trans, plus the v2 tints @accent-soft (selection fill), @fg-soft      │
+ * │          (secondary text), @bg-sheen (the window's top light) and the image-panel  │
+ * │          gradients @panel-fallback, @panel-glow, @panel-scrim (see launcher.rasi). │
+ * │ type     JetBrainsMono Nerd Font Medium 12 (inherited); prompt glyph 15, @accent;  │
+ * │          big glyphs (power buttons) 28; content @fg; secondary @fg-soft or Pango   │
+ * │          alpha='72%' (4.5:1 or better); @muted only for rules and separators,      │
+ * │          never for words.                                                          │
+ * │ window   radius 16, border 2 px @accent (the focus ring), padding 16, background   │
+ * │          @bg-trans + @bg-sheen (picom blurs what shows through; its rule for Rofi  │
+ * │          uses the same 16 px radius).                                              │
+ * │ blocks   radius 12 for surfaces inside the window (input bar, footer, image panel, │
+ * │          buttons), 12 px apart. Input bar: @bg-alt, padding 11 16, spacing 12.     │
+ * │ rows     radius 10, padding 8 14, spacing 12, a 2 px ring that stays transparent   │
+ * │          until the row is selected: then @accent-soft fill, @accent ring, @fg text.│
+ * │          Ring + padding = 16 = the input bar's padding, and the prompt glyph is as │
+ * │          wide as the row icons (24 px; launcher 32 px), so glyph, icons and text   │
+ * │          line up in columns.                                                       │
+ * │ pills    tabs and chips are fully round (radius 50%: rofi measures % against the   │
+ * │          monitor and caps a radius at half the height), padding 6 16; tabs sit in  │
+ * │          an @bg-alt capsule (padding 4) and the current one is an @accent fill     │
+ * │          with @on-accent text, like the bar's focused workspace.                   │
+ * │ footer   -mesg hints sit under the list: @bg-dark bar, radius 12, padding 9 16,    │
+ * │          keys in <b>.                                                              │
+ * │ grids    listview columns N, element orientation vertical (icon on top), the same  │
+ * │          ring; unselected tiles may rest on @bg-alt (power.rasi).                  │
+ * └────────────────────────────────────────────────────────────────────────────────────┘
+ *
+ * Layout:  [mode-switcher]   (hidden unless a menu enables it: keys.rasi, launcher.rasi)
+ *          [glyph prompt ❯ entry ......... 12/48]
+ *          [listview]
+ *          [message]         (a footer of key hints, only when a menu passes -mesg)
+ */
+
+@import "colors.rasi"
+
+* {
+    font:             "JetBrainsMono Nerd Font,Noto Sans CJK JP Medium 12";  /* CJK fallback for あ */
+    background-color: transparent;  /* widgets paint only where we say so */
+    text-color:       @fg;
+    spacing:          0;
+}
+
+window {
+    location:         center;
+    anchor:           center;
+    width:            640px;
+    padding:          16px;
+    border:           2px solid;
+    border-color:     @accent;
+    border-radius:    16px;
+    background-color: @bg-trans;   /* 95% opaque: picom blurs what shows through */
+    background-image: @bg-sheen;   /* a faint accent light on the top of the glass */
+    cursor:           default;
+}
+
+mainbox {
+    spacing:  12px;
+    children: [ mode-switcher, inputbar, listview, message ];
+}
+
+/* ---- input bar: accent glyph, menu name ❯ entry, match counter -------------------- */
+
+inputbar {
+    padding:          11px 16px;
+    spacing:          12px;
+    border-radius:    12px;
+    background-color: @bg-alt;
+    children:         [ textbox-prompt-icon, prompt, textbox-prompt-sep, entry, counter ];
+}
+
+textbox-prompt-icon {
+    expand:           false;
+    content:          "󰍉";    /* menus swap this glyph in their own .rasi */
+    font:             "JetBrainsMono Nerd Font 15";
+    text-color:       @accent;
+    width:            24px;    /* = element-icon size: the glyph sits over the icon column */
+    horizontal-align: 0.5;
+    vertical-align:   0.5;
+}
+
+prompt {
+    text-color:     @fg-dim;
+    vertical-align: 0.5;
+}
+
+textbox-prompt-sep {
+    expand:         false;
+    content:        "❯";   /* the zsh prompt character */
+    text-color:     @muted;
+    vertical-align: 0.5;
+}
+
+entry {
+    expand:            true;
+    placeholder:       "Search…";
+    placeholder-color: @fg-soft;
+    cursor:            text;
+    vertical-align:    0.5;
+}
+
+counter {   /* "3/48": matches / total, packed tight on the right */
+    expand:      false;
+    orientation: horizontal;
+    children:    [ num-filtered-rows, textbox-num-sep, num-rows ];
+}
+
+num-filtered-rows, textbox-num-sep, num-rows {
+    expand:         false;
+    text-color:     @fg-soft;
+    vertical-align: 0.5;
+}
+
+textbox-num-sep {
+    content:    "/";
+    text-color: @muted;
+}
+
+/* ---- message: a footer of key hints or status a menu passes with -mesg ------------- */
+
+message {
+    padding:          9px 16px;
+    border-radius:    12px;
+    background-color: @bg-dark;
+}
+
+textbox {
+    text-color:     @fg-dim;
+    vertical-align: 0.5;
+}
+
+/* ---- list ------------------------------------------------------------------------ */
+
+listview {
+    lines:        10;
+    columns:      1;
+    spacing:      4px;
+    fixed-height: true;    /* the window keeps its size while you type */
+    dynamic:      true;
+    cycle:        true;
+    scrollbar:    false;   /* rofi 1.7 draws it even when every row fits; the counter says enough */
+}
+
+element {
+    /* ring 2 + padding 14 = the input bar's 16 px, and spacing 12 = its spacing, so the
+     * icons line up under the prompt glyph and the text under the prompt */
+    padding:       8px 14px;
+    spacing:       12px;
+    border:        2px solid;
+    border-color:  transparent;   /* the ring: shown only on the selected row */
+    border-radius: 10px;
+    cursor:        pointer;
+    children:      [ element-icon, element-text ];
+}
+
+element normal.normal,
+element alternate.normal {
+    background-color: transparent;
+    text-color:       @fg;
+}
+
+element selected.normal {
+    background-color: @accent-soft;
+    border-color:     @accent;
+    text-color:       @fg;
+}
+
+/* urgent (alerts) and active (current / enabled) keep their colour when selected */
+element normal.urgent,
+element alternate.urgent {
+    background-color: transparent;
+    text-color:       @urgent;
+}
+
+element selected.urgent {
+    background-color: @accent-soft;
+    border-color:     @urgent;
+    text-color:       @urgent;
+}
+
+element normal.active,
+element alternate.active {
+    background-color: transparent;
+    text-color:       @accent2;
+}
+
+element selected.active {
+    background-color: @accent-soft;
+    border-color:     @accent;
+    text-color:       @accent2;
+}
+
+element-icon {
+    size:             24px;
+    vertical-align:   0.5;
+    background-color: transparent;
+    text-color:       inherit;
+    cursor:           inherit;
+}
+
+element-text {
+    vertical-align:   0.5;
+    highlight:        bold;   /* matched characters; a colour here can't use theme variables */
+    background-color: transparent;
+    text-color:       inherit;
+    cursor:           inherit;
+}
+
+/* ---- mode switcher: pages as a segmented pill, the current one in the accent ------- */
+
+mode-switcher {
+    enabled:          false;   /* menus with pages (keys.rasi, launcher.rasi) turn it on */
+    spacing:          4px;
+    padding:          4px;
+    border-radius:    50%;
+    background-color: @bg-alt;
+}
+
+button {
+    padding:          6px 16px;
+    border-radius:    50%;
+    background-color: transparent;
+    text-color:       @fg-dim;
+    horizontal-align: 0.5;
+    vertical-align:   0.5;
+    cursor:           pointer;
+}
+
+button selected {
+    background-color: @accent;
+    text-color:       @on-accent;
+}
+
+scrollbar {   /* off by default; long lists (keys.rasi) turn it on */
+    handle-width:     4px;
+    handle-color:     @border-col;
+    border-radius:    2px;
+    background-color: transparent;
+}
+
+/* ---- rofi -e and startup error dialogs --------------------------------------------- */
+
+error-message {
+    padding:          12px;
+    background-color: transparent;
+}

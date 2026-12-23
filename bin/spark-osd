@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# spark-osd: change the volume with wpctl, then show the new level as one small dunst card
+# (an on-screen display) that replaces the previous one. Bound to the media keys and
+# Super+F10/F11/F12 in the i3 config.
+SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
+# shellcheck source=../lib/spark.sh
+. "$SPARK/lib/spark.sh"
+set -u -o pipefail
+
+usage() {
+  cat <<'EOF'
+usage: spark-osd volume up|down|mute|mic-mute|show
+
+  volume up         output volume +5 % (never above 100 %); also unmutes, like GNOME
+  volume down       output volume -5 %
+  volume mute       mute or unmute the output
+  volume mic-mute   mute or unmute the microphone
+  volume show       show the output level without changing it
+
+The card shows a glyph for the level, the label and the percentage, with the level as a
+progress bar (dunst stack tag spark-osd, low urgency, about 1.2 s; dunst's [spark_osd]
+rule styles it). It stays quiet when wpctl or the audio device is missing, and while
+do-not-disturb is on (the volume still changes).
+EOF
+}
+
+STEP=5
+SINK=@DEFAULT_AUDIO_SINK@
+SOURCE=@DEFAULT_AUDIO_SOURCE@
+
+# nf-md glyphs as UTF-8 bytes (independent of the locale i3 runs this with)
+G_HIGH=$'\xf3\xb0\x95\xbe'    # U+F057E volume-high
+G_MEDIUM=$'\xf3\xb0\x96\x80'  # U+F0580 volume-medium
+G_LOW=$'\xf3\xb0\x95\xbf'     # U+F057F volume-low
+G_OFF=$'\xf3\xb0\x96\x81'     # U+F0581 volume-off
+G_MIC=$'\xf3\xb0\x8d\xac'     # U+F036C microphone
+G_MIC_OFF=$'\xf3\xb0\x8d\xad' # U+F036D microphone-off
+
+quiet_exit() {  # quiet_exit REASON → log once per boot, exit 0 (hard rule 7: no popups)
+  local mark="$SPARK_RUN/osd-quiet"
+  if [ ! -e "$mark" ]; then
+    spark_log "spark-osd: $1 (no OSD; logged once per boot)"
+    : >"$mark" 2>/dev/null
+  fi
+  exit 0
+}
+
+read_level() {  # read_level TARGET → "PERCENT MUTED" (MUTED is 0 or 1); fails without a device
+  local out vol pct
+  out=$(timeout 2 wpctl get-volume "$1" 2>/dev/null) || return 1
+  # "Volume: 0.45" or "Volume: 0.45 [MUTED]"
+  vol=${out#Volume: }
+  vol=${vol%% *}
+  [[ "$vol" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 1
+  pct=$(awk -v v="$vol" 'BEGIN { printf "%d", v * 100 + 0.5 }')
+  printf '%s %s\n' "$pct" "$([[ "$out" == *MUTED* ]] && echo 1 || echo 0)"
+}
+
+esc() {  # esc TEXT → TEXT safe inside dunst's Pango markup
+  local s="${1//&/"&amp;"}"
+  s="${s//</"&lt;"}"
+  printf '%s' "${s//>/"&gt;"}"
+}
+
+show() {  # show GLYPH LABEL PERCENT MUTED → the OSD card
+  local glyph="$1" label="$2" pct="$3" muted="$4" gcol vcol value body args=()
+  have notify-send || return 0
+  # Do-not-disturb pauses dunst: a queued OSD would pop up, stale, when it ends.
+  if have dunstctl && [ "$(timeout 1 dunstctl is-paused 2>/dev/null)" = true ]; then
+    return 0
+  fi
+  spark_theme_load "$THEME" >/dev/null 2>&1 || true
+  gcol="${T_accent2:-#7dcfff}" vcol="${T_fg_dim:-#a9b1d6}"
+  value="$pct%"
+  if [ "$muted" = 1 ]; then
+    gcol="${T_muted:-#565f89}"
+    value="muted"
+    args+=(-c x-spark.muted)   # dunst's [spark_osd_muted] rule greys the bar
+  fi
+  [ "$pct" -gt 100 ] 2>/dev/null && pct=100
+  # dunst always escapes the summary, so the markup goes in the body (the summary stays
+  # plain text for anything that lists notifications). The glyph is 20 pt, lowered by
+  # 3.5 pt so that it centres on the 11 pt text line.
+  body="<span foreground='$gcol' size='20480' rise='-3584'>$glyph</span>   <b>$(esc "$label")</b>   <span foreground='$vcol'>$value</span>"
+  notify-send -a spark-osd -u low -e -t 1200 \
+    -h string:x-dunst-stack-tag:spark-osd -h "int:value:$pct" "${args[@]}" \
+    "$label $value" "$body" >/dev/null 2>&1 || true
+}
+
+volume() {
+  local action="${1:-show}" level pct muted glyph
+  case "$action" in
+    up|down|mute|mic-mute|show) ;;
+    -h|--help|help) usage; return 0 ;;
+    *) usage >&2; return 2 ;;
+  esac
+  have wpctl || quiet_exit "wpctl is not installed"
+  case "$action" in
+    mic-mute)
+      timeout 2 wpctl set-mute "$SOURCE" toggle >/dev/null 2>&1 || quiet_exit "no microphone (wpctl set-mute $SOURCE failed)"
+      level=$(read_level "$SOURCE") || quiet_exit "no microphone level"
+      read -r pct muted <<<"$level"
+      if [ "$muted" = 1 ]; then glyph=$G_MIC_OFF; else glyph=$G_MIC; fi
+      show "$glyph" "Microphone" "$pct" "$muted"
+      return 0 ;;
+    up)
+      timeout 2 wpctl set-volume -l 1.0 "$SINK" "$STEP%+" >/dev/null 2>&1 || quiet_exit "no output device"
+      timeout 2 wpctl set-mute "$SINK" 0 >/dev/null 2>&1 ;;
+    down)
+      timeout 2 wpctl set-volume "$SINK" "$STEP%-" >/dev/null 2>&1 || quiet_exit "no output device" ;;
+    mute)
+      timeout 2 wpctl set-mute "$SINK" toggle >/dev/null 2>&1 || quiet_exit "no output device" ;;
+  esac
+  level=$(read_level "$SINK") || quiet_exit "no output level"
+  read -r pct muted <<<"$level"
+  if [ "$muted" = 1 ] || [ "$pct" -eq 0 ]; then glyph=$G_OFF
+  elif [ "$pct" -lt 34 ]; then glyph=$G_LOW
+  elif [ "$pct" -lt 67 ]; then glyph=$G_MEDIUM
+  else glyph=$G_HIGH
+  fi
+  show "$glyph" "Volume" "$pct" "$muted"
+}
+
+case "${1:-}" in
+  -h|--help|help) usage; exit 0 ;;
+  "") usage >&2; exit 2 ;;
+  volume) shift; volume "$@" ;;
+  *) echo "spark-osd: unknown command '$1'" >&2; usage >&2; exit 2 ;;
+esac

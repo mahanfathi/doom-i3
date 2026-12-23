@@ -1,0 +1,26 @@
+#!/bin/sh
+# spark-i3-session: the command behind the "Spark i3" login session.
+# setup-system.sh installs it to /usr/local/bin. GDM runs it through /etc/gdm3/Xsession,
+# which has already sourced ~/.profile and ~/.xprofile (so SPARK_HOME set there counts).
+#
+# It hands over to the checkout's bin/spark-session. If that is missing or not
+# executable (repo moved, half-finished install), plain i3 still gives a usable desktop
+# instead of bouncing straight back to the login screen.
+
+case "${1:-}" in
+  -h|--help)
+    echo "usage: spark-i3-session   (started by GDM for the \"Spark i3\" session)"
+    echo "runs \${SPARK_HOME:-\$HOME/spark-desktop}/bin/spark-session, else plain i3"
+    exit 0
+    ;;
+esac
+
+session="${SPARK_HOME:-$HOME/spark-desktop}/bin/spark-session"
+
+if [ -x "$session" ]; then
+  exec "$session"
+fi
+
+# GDM sends session stderr to the journal: `journalctl -b | grep spark-i3-session` finds it
+echo "spark-i3-session: $session is missing or not executable; starting plain i3" >&2
+exec i3

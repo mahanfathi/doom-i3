@@ -1,0 +1,46 @@
+# Spark: graphite with NVIDIA green (#76b900), matching the Yaru-nvidia-dark GTK theme.
+# Format: key=value, one per line, no inline comments. Colours are #rrggbb; name,
+# wallpaper_style, gtk_theme and icon_theme are plain strings (gtk_theme/icon_theme: the
+# Yaru accent variant nearest the accent; here GNOME's own setup). Read by spark-theme and lib/.
+name=Spark
+wallpaper_style=contours
+gtk_theme=Yaru-nvidia-dark
+icon_theme=Yaru-nvidia
+
+bg=#121413
+bg_dark=#0c0d0d
+bg_alt=#1a1d1c
+bg_hl=#252a27
+border=#353b37
+fg=#e2e6e3
+fg_dim=#b4bcb6
+muted=#6b746e
+accent=#76b900
+accent2=#5fb3f9
+on_accent=#0c0d0d
+urgent=#ff5f56
+warn=#f5b83d
+ok=#8fd400
+info=#5fb3f9
+
+color0=#1a1d1c
+color1=#f0605a
+color2=#76b900
+color3=#e8c35a
+color4=#5fa8f0
+color5=#c68be8
+color6=#4cc7b8
+color7=#c9d0cb
+color8=#4a524d
+color9=#ff8a84
+color10=#9be31c
+color11=#f8d97e
+color12=#8cc4ff
+color13=#dcabf7
+color14=#7ee3d6
+color15=#f2f5f3
+
+cursor=#76b900
+cursor_text=#0c0d0d
+selection_bg=#2d3a1f
+selection_fg=#e2e6e3

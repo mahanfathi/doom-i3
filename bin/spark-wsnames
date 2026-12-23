@@ -1,0 +1,562 @@
+#!/usr/bin/python3
+"""spark-wsnames: app icons in the i3 workspace names, for the bar ("3" -> "3 󰈹 󰆍").
+
+usage:
+  spark-wsnames              run the daemon (polybar's launch.sh starts it when WS_ICONS=on;
+                             extra copies exit at once; with WS_ICONS=off it restores and exits)
+  spark-wsnames --restore    stop the daemon and give every workspace its plain number back
+  spark-wsnames --toggle     flip WS_ICONS in spark.conf and apply it at once
+  spark-wsnames --print      show the name each workspace would get (changes nothing)
+  spark-wsnames -h | --help  show this help
+
+A workspace's name becomes its number followed by one Nerd Font glyph per kind of app on
+it (from the window's WM_CLASS class or instance, in tree order): at most four distinct
+icons, then "+n" for the rest. The number stays first, so `workspace number N` and every
+binding keep working. Only names that are a bare number, or exactly what this daemon
+writes, are ever touched: a workspace you named yourself ("3: mail") is left alone.
+Renames happen only when the wanted name differs from the current one.
+
+The daemon follows i3 over IPC (windows opening, closing and moving, workspaces appearing),
+reconnects when i3 restarts in place, re-reads spark.conf when it changes (WS_ICONS=off
+restores the plain names and stops it), and exits once the X display or i3 is gone.
+SIGTERM/SIGINT restore the plain names first. Single instance: $SPARK_RUN/spark-wsnames.lock.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+SPARK = os.environ.get("SPARK_HOME") or os.path.expanduser("~/spark-desktop")
+sys.path.insert(0, os.path.join(SPARK, "lib"))
+import sparklib  # noqa: E402
+
+NAME = "spark-wsnames"
+TICK = "spark:wsnames"
+LOCK_FILE = sparklib.RUN / f"{NAME}.lock"
+GIVE_UP_AFTER = 60.0          # seconds without any i3 before the daemon exits
+RETRY = 10.0                  # seconds before a rename that i3 refused is tried again
+MAX_ICONS = 4
+
+# WM_CLASS class or instance (lower case, whole match) -> nf-md glyph (Material Design
+# icons in the Nerd Font, U+F0000 and up). First match wins; anything else gets GENERIC.
+APPS: list[tuple[str, str]] = [
+    # terminals; spark-float is spark_term's floating tool window (btop, nmtui, ...)
+    (r"alacritty|kitty|xterm|uxterm|urxvt|rxvt.*|st(-256color)?|foot(client)?|wezterm"
+     r"|org\.wezfurlong\.wezterm|gnome-terminal(-server)?|org\.gnome\.(terminal|console|ptyxis)"
+     r"|kgx|konsole|terminator|tilix|xfce4-terminal|lxterminal|ghostty|com\.mitchellh\.ghostty"
+     r"|spark-float", "\U000f018d"),                                   # console
+    (r"firefox(-esr)?|navigator|librewolf|floorp|zen(-alpha|-beta)?", "\U000f0239"),   # firefox
+    (r"google-chrome(-[a-z]+)?|chromium(-browser)?|brave-browser|microsoft-edge(-[a-z]+)?"
+     r"|vivaldi(-stable)?", "\U000f02af"),                             # chrome
+    (r"code(-oss|-insiders)?|vscodium|codium|cursor", "\U000f0a1e"),  # vs code
+    (r"com\.anthropic\.claude|claude", "\U000f0674"),                 # creation (sparkles)
+    (r"zathura|org\.pwmt\.zathura|evince|org\.gnome\.evince|okular|org\.kde\.okular|papers"
+     r"|org\.gnome\.papers", "\U000f0226"),                            # pdf
+    (r"nautilus|org\.gnome\.nautilus|thunar|pcmanfm(-qt)?|nemo|dolphin|org\.kde\.dolphin"
+     r"|ranger|yazi|xdg-desktop-portal-gtk", "\U000f024b"),           # folder
+    (r"pavucontrol|org\.pulseaudio\.pavucontrol|pwvucontrol|helvum|qpwgraph", "\U000f057e"),
+    (r"copyq|com\.github\.hluk\.copyq", "\U000f0147"),                # clipboard
+    (r"nsxiv|sxiv|feh|imv|eog|org\.gnome\.eog|loupe|org\.gnome\.loupe|ristretto|gthumb"
+     r"|gwenview|org\.kde\.gwenview", "\U000f02e9"),                   # image
+    (r"gimp(-[0-9.]+)?|krita|inkscape|org\.inkscape\.inkscape", "\U000f03d8"),  # palette
+    (r"slack", "\U000f04b1"),
+    (r"microsoft teams.*|teams(-for-linux|-insiders)?", "\U000f02bb"),
+    (r"spotify", "\U000f04c7"),
+    (r"discord|vesktop|webcord", "\U000f066f"),
+    (r"thunderbird|evolution|org\.gnome\.evolution|geary|org\.gnome\.geary", "\U000f01ee"),  # email
+    (r"vlc", "\U000f057c"),
+    (r"mpv|celluloid|io\.github\.celluloid_player\.celluloid|totem|org\.gnome\.totem",
+     "\U000f0381"),                                                    # movie
+    (r"obs|com\.obsproject\.studio", "\U000f0567"),                   # video camera
+    (r"steam", "\U000f04d3"),
+    (r"libreoffice.*|soffice", "\U000f0219"),                        # document
+    (r"jetbrains-.*|sublime_text|zed|dev\.zed\.zed|emacs|gvim|neovide", "\U000f0169"),  # { }
+    (r"gnome-control-center|org\.gnome\.settings|lxappearance|nwg-look", "\U000f0493"),  # cog
+    (r"nvidia-settings", "\U000f08ae"),                               # expansion card (gpu)
+    (r"arandr", "\U000f0379"),                                        # monitor
+    (r"blueman-manager|blueberry", "\U000f00af"),                     # bluetooth
+    (r"gnome-calculator|org\.gnome\.calculator|qalculate(-gtk)?|galculator", "\U000f00ec"),
+    (r"gcr-prompter|keepassxc|org\.keepassxc\.keepassxc|seahorse", "\U000f0306"),  # key
+    (r"polkit-gnome-authentication-agent-1", "\U000f0498"),           # shield
+    (r"nm-connection-editor", "\U000f05a9"),                          # wifi
+    # monitors that run in a terminal only get their own icon when started with their own
+    # class (e.g. alacritty --class btop); spark_term's floating windows are terminals
+    (r"btop|htop|nvtop|bottom|glances", "\U000f012a"),               # chart
+]
+GENERIC = "\U000f08c6"                                                 # an app window
+SKIP_INSTANCES = {"spark-dropdown"}   # the dropdown terminal only visits a workspace
+
+_COMPILED = [(re.compile(pat), glyph) for pat, glyph in APPS]
+GLYPHS = {glyph for _pat, glyph in APPS} | {GENERIC}
+_MORE = re.compile(r"\+[0-9]+")
+
+
+def glyph_for(window_class: str | None, window_instance: str | None) -> str:
+    """The glyph for a window, from its WM_CLASS class, else its instance."""
+    for value in (window_class, window_instance):
+        value = (value or "").strip().lower()
+        if not value:
+            continue
+        for pat, glyph in _COMPILED:
+            if pat.fullmatch(value):
+                return glyph
+    return GENERIC
+
+
+def ours(name: str, num: int | None) -> bool:
+    """True for names this daemon may rewrite: "N", or "N" + its own icons (+n)."""
+    if num is None or num < 0:
+        return False
+    head, _sep, rest = name.partition(" ")
+    if head != str(num):
+        return False
+    if not rest:
+        return True
+    tokens = rest.split(" ")
+    for i, tok in enumerate(tokens):
+        if tok in GLYPHS or (i == len(tokens) - 1 and _MORE.fullmatch(tok)):
+            continue
+        return False
+    return True
+
+
+def windows_of(ws) -> list:
+    """The workspace's windows in reading order: tiled ones left to right (depth first),
+    then the floating ones."""
+    out: list = []
+
+    def walk(con) -> None:
+        if con.window:
+            out.append(con)
+        for child in con.nodes:
+            walk(child)
+
+    for child in ws.nodes:
+        walk(child)
+    for child in ws.floating_nodes:
+        walk(child)
+    return out
+
+
+def icons_of(ws) -> list[str]:
+    """Distinct glyphs of the workspace's windows, in reading order."""
+    seen: list[str] = []
+    for con in windows_of(ws):
+        if (con.window_instance or "") in SKIP_INSTANCES:
+            continue
+        glyph = glyph_for(con.window_class, con.window_instance)
+        if glyph not in seen:
+            seen.append(glyph)
+    return seen
+
+
+def wanted_name(num: int, icons: list[str]) -> str:
+    if not icons:
+        return str(num)
+    shown = icons[:MAX_ICONS]
+    more = len(icons) - len(shown)
+    return " ".join([str(num), *shown] + ([f"+{more}"] if more else []))
+
+
+def quote(name: str) -> str:
+    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def plan(i3, enabled: bool = True) -> list[tuple[str, str]]:
+    """(current, wanted) for every workspace whose name should change."""
+    changes = []
+    for ws in i3.get_tree().workspaces():
+        name, num = ws.name or "", ws.num
+        if name.startswith("__") or not ours(name, num):
+            continue
+        want = wanted_name(num, icons_of(ws)) if enabled else str(num)
+        if want != name:
+            changes.append((name, want))
+    return changes
+
+
+def rename(i3, old: str, new: str) -> str | None:
+    """Rename a workspace; returns i3's error, or None on success."""
+    try:
+        reply = i3.command(f"rename workspace {quote(old)} to {quote(new)}")
+    except Exception as exc:  # noqa: BLE001 - i3 going away mid-command
+        return f"{type(exc).__name__}: {exc}"
+    if reply and not reply[0].success:
+        return reply[0].error or "failed"
+    return None
+
+
+# --- connection handling (as in spark-autotile) --------------------------------------
+
+# i3ipc's Connection with a reader that cannot spin when i3 closes the socket mid-message
+make_connection_class = sparklib.make_connection_class
+
+
+def find_socket() -> str | None:
+    """IPC socket of the i3 that owns this X display; $I3SOCK as a fallback."""
+    if os.environ.get("DISPLAY"):
+        try:
+            res = subprocess.run(["i3", "--get-socketpath"], capture_output=True, text=True, timeout=3)
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return os.environ.get("I3SOCK") or None
+
+
+def connect():
+    """A fresh connection to this display's i3, or raise."""
+    path = find_socket()
+    if not path:
+        raise ConnectionError("no i3 IPC socket found")
+    return make_connection_class()(socket_path=path, auto_reconnect=False)
+
+
+def x_alive() -> bool:
+    """False once the X server is gone, i.e. the session has ended."""
+    if not os.environ.get("DISPLAY"):
+        return True                                 # unknown: rely on GIVE_UP_AFTER
+    try:
+        import Xlib.display
+        Xlib.display.Display().close()
+        return True
+    except Exception:  # noqa: BLE001  (python-xlib raises several unrelated types)
+        return False
+
+
+def icons_enabled() -> bool:
+    return sparklib.load_conf().get("WS_ICONS", "on").strip().lower() == "on"
+
+
+class Stop(BaseException):
+    """Raised by the signal handlers. A BaseException, so no `except Exception` swallows it;
+    i3ipc 2.2.1's main loop still does (a `break` in its `finally`), so run_daemon also
+    checks the `stopping` flag the handler sets once i3.main() returns."""
+
+
+# --- the daemon ----------------------------------------------------------------------
+
+class Namer:
+    def __init__(self, i3) -> None:
+        self.i3 = i3
+        self.exit_requested = False      # i3 itself exits (log out)
+        self.disabled = False            # WS_ICONS turned off
+        self._stamp: int | None = -1
+        # (old, new) -> when a rename failed (say "7" -> "7 X" while another "7 X" exists):
+        # retried at most every RETRY seconds, and logged once.
+        self._failed: dict[tuple[str, str], float] = {}
+        self._last_error = ("", 0.0)
+
+    def guard(self, fn, *args) -> None:
+        try:
+            fn(*args)
+        except Exception as exc:  # noqa: BLE001 - one odd event must not end the daemon
+            msg = f"{fn.__name__}: {type(exc).__name__}: {exc}"
+            last, when = self._last_error
+            if msg != last or time.monotonic() - when > 60:
+                sparklib.log(msg)
+                self._last_error = (msg, time.monotonic())
+
+    def subscribe(self) -> None:
+        from i3ipc import Event
+        on = self.i3.on
+        on(Event.WINDOW, lambda _c, e: self.guard(self.on_window, e))
+        on(Event.WORKSPACE, lambda _c, e: self.guard(self.on_workspace, e))
+        on(Event.TICK, lambda _c, e: self.guard(self.on_tick, e))
+        on(Event.SHUTDOWN, lambda _c, e: self.guard(self.on_shutdown, e))
+
+    def on_window(self, event) -> None:
+        # Titles, marks and urgency do not change which apps a workspace holds. Focus does
+        # count: some apps (Spotify, Electron) set WM_CLASS only after they map.
+        if event.change in ("new", "close", "move", "floating", "focus"):
+            self.sync()
+
+    def on_workspace(self, event) -> None:
+        if event.change in ("init", "empty", "rename", "move", "reload", "restored"):
+            self.sync()
+
+    def on_tick(self, event) -> None:
+        if event.payload == TICK:
+            self._stamp = -1                 # re-read spark.conf
+            self.sync()
+
+    def on_shutdown(self, event) -> None:
+        if getattr(event, "change", "") == "exit":
+            self.exit_requested = True
+
+    def settings_changed(self) -> bool:
+        """Re-read WS_ICONS when spark.conf changed; True if icons were just turned off."""
+        try:
+            stamp: int | None = (sparklib.SPARK / "spark.conf").stat().st_mtime_ns
+        except OSError:
+            stamp = None
+        if stamp == self._stamp:
+            return False
+        self._stamp = stamp
+        if not icons_enabled():
+            self.disabled = True
+            return True
+        return False
+
+    def sync(self) -> None:
+        if self.settings_changed():
+            self.i3.main_quit()               # run_daemon restores the names and exits
+            return
+        now = time.monotonic()
+        for old, new in plan(self.i3):
+            key = (old, new)
+            if now - self._failed.get(key, -RETRY) < RETRY:
+                continue
+            err = rename(self.i3, old, new)
+            if not err:
+                self._failed.pop(key, None)
+                continue
+            if key not in self._failed:
+                sparklib.log(f"{NAME}: cannot rename workspace {old!r} to {new!r}: {err}")
+            self._failed[key] = now
+        if len(self._failed) > 64:
+            self._failed.clear()
+
+
+def restore(i3=None) -> int:
+    """Give every workspace we named its plain number back. Returns how many failed."""
+    own = i3 is None
+    try:
+        i3 = i3 or connect()
+    except Exception:  # noqa: BLE001 - no i3: nothing to restore
+        return 0
+    failed = 0
+    try:
+        for old, new in plan(i3, enabled=False):
+            if rename(i3, old, new):
+                failed += 1
+    except Exception:  # noqa: BLE001 - i3 went away meanwhile
+        failed += 1
+    finally:
+        if own:
+            i3.close()
+    return failed
+
+
+def acquire_lock() -> int | None:
+    fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}\n".encode())
+    return fd                                        # held (open) for the life of the daemon
+
+
+def daemon_pid() -> int | None:
+    """PID of the running daemon (its lock is held), else None."""
+    try:
+        fd = os.open(LOCK_FILE, os.O_RDONLY | os.O_CREAT, 0o644)
+    except OSError:
+        return None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            data = os.pread(fd, 32, 0).decode(errors="replace").strip()
+            return int(data) if data.isdigit() else -1
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return None
+    finally:
+        os.close(fd)
+
+
+def stop_daemon(timeout: float = 3.0) -> None:
+    """SIGTERM the running daemon (it restores the names) and wait for it to go."""
+    pid = daemon_pid()
+    if not pid or pid <= 0:
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    end = time.monotonic() + timeout
+    while time.monotonic() < end and daemon_pid():
+        time.sleep(0.05)
+
+
+def missing_i3ipc() -> int:
+    print(f"{NAME}: python3-i3ipc is not installed (sudo apt install python3-i3ipc)", file=sys.stderr)
+    sparklib.log("python3-i3ipc missing; no workspace icons")
+    return 1
+
+
+def run_daemon() -> int:
+    try:
+        make_connection_class()
+    except ImportError:
+        return missing_i3ipc()
+    try:
+        lock = acquire_lock()
+    except OSError as exc:
+        print(f"{NAME}: cannot create {LOCK_FILE}: {exc}", file=sys.stderr)
+        return 1
+    if lock is None:
+        return 0                                    # already running
+    if not icons_enabled():
+        restore()
+        return 0
+
+    stopping = [False]
+
+    def on_signal(_sig, _frame):
+        if stopping[0]:
+            return                                  # already on the way out
+        stopping[0] = True
+        raise Stop()
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, on_signal)
+
+    i3 = None
+    delay, down_since, connected_before = 0.25, None, False
+    try:
+        while True:
+            try:
+                i3 = connect()
+            except Exception as exc:  # noqa: BLE001
+                now = time.monotonic()
+                down_since = down_since or now
+                if not x_alive():
+                    sparklib.log(f"{NAME}: X display is gone; exiting")
+                    return 0
+                if now - down_since > GIVE_UP_AFTER:
+                    sparklib.log(f"{NAME}: i3 unreachable for {GIVE_UP_AFTER:.0f} s ({exc}); exiting")
+                    return 1
+                time.sleep(delay)
+                delay = min(delay * 2, 5.0)         # back off: 0.25, 0.5, 1, 2, 4, 5, 5 ...
+                continue
+
+            sparklib.log(f"{NAME}: {'reconnected' if connected_before else 'connected'} to i3")
+            connected_before, down_since, delay = True, None, 0.25
+            namer = Namer(i3)
+            try:
+                namer.subscribe()
+                namer.guard(namer.sync)             # catch up with whatever changed meanwhile
+                if not namer.disabled:
+                    i3.main()                       # returns when i3 closes the socket
+            except Exception as exc:  # noqa: BLE001
+                sparklib.log(f"{NAME}: event loop stopped: {type(exc).__name__}: {exc}")
+            if stopping[0]:
+                raise Stop()                        # the signal landed inside i3.main()
+            if namer.disabled:
+                sparklib.log(f"{NAME}: WS_ICONS is off; plain names restored")
+                restore(i3)
+                return 0
+            i3.close()
+            i3 = None
+            if namer.exit_requested:
+                return 0                            # i3 exits: the names go with it
+            time.sleep(0.2)                         # i3 is restarting: give it a moment
+    except Stop:
+        # A fresh connection: the signal may have cut the old one off mid-message.
+        if i3 is not None:
+            i3.close()
+            i3 = None
+        failed = restore()
+        sparklib.log(f"{NAME}: stopped; plain names restored" + (f" ({failed} failed)" if failed else ""))
+        return 0
+    finally:
+        if i3 is not None:
+            i3.close()
+
+
+def cmd_restore() -> int:
+    stop_daemon()
+    try:
+        make_connection_class()
+    except ImportError:
+        return missing_i3ipc()
+    return 1 if restore() else 0
+
+
+def bar_running() -> bool:
+    return sparklib.running("polybar")   # this session's (not a container's of the same uid)
+
+
+def cmd_toggle() -> int:
+    enable = not icons_enabled()
+    try:
+        sparklib.conf_set("WS_ICONS", "on" if enable else "off")
+    except OSError as exc:
+        print(f"{NAME}: cannot write spark.conf: {exc}", file=sys.stderr)
+        return 1
+    launch = os.path.join(sparklib.SPARK, "config", "polybar", "launch.sh")
+    if os.environ.get("DISPLAY") and os.access(launch, os.X_OK) and bar_running():
+        # The bar's launch.sh starts the daemon (or restores the names) and rebuilds the
+        # workspace pills, whose padding depends on WS_ICONS.
+        try:
+            subprocess.Popen([launch], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            pass
+    elif enable:
+        if not daemon_pid():
+            try:
+                subprocess.Popen([os.path.realpath(__file__)], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+            except OSError:
+                pass
+    else:
+        cmd_restore()
+    sparklib.notify(f"Workspace icons {'on' if enable else 'off'}",
+                    "App icons next to the workspace numbers." if enable else "Plain workspace numbers.",
+                    urgency="low", icon="view-grid", timeout_ms=2000)
+    return 0
+
+
+def cmd_print() -> int:
+    try:
+        i3 = connect()
+    except ImportError:
+        return missing_i3ipc()
+    except Exception as exc:  # noqa: BLE001
+        print(f"{NAME}: cannot reach i3: {exc}", file=sys.stderr)
+        return 1
+    try:
+        for ws in i3.get_tree().workspaces():
+            name, num = ws.name or "", ws.num
+            if name.startswith("__"):
+                continue
+            want = wanted_name(num, icons_of(ws)) if ours(name, num) else name
+            print(f"{name}\t{want}\t{'ours' if ours(name, num) else 'user'}")
+    finally:
+        i3.close()
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if not argv:
+        try:
+            return run_daemon()
+        except KeyboardInterrupt:
+            return 0
+    if argv == ["--restore"]:
+        return cmd_restore()
+    if argv == ["--toggle"]:
+        return cmd_toggle()
+    if argv == ["--print"]:
+        return cmd_print()
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

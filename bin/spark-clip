@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# spark-clip: CopyQ clipboard history in rofi, like vim's registers (Super+c).
+#
+#   spark-clip [menu]   pick an item: Enter copies it to the clipboard, Shift+Del removes it
+#   spark-clip clear    empty the history (pinned items stay)
+#
+# The whole list comes from one `copyq eval` call: one row per item, newlines shown as ⏎,
+# cut at about 160 characters and escaped for Pango markup. The copyq server is started
+# when it is not running.
+SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
+# shellcheck source=../lib/spark.sh
+. "$SPARK/lib/spark.sh"
+set -u -o pipefail
+
+usage() {
+  sed -n '2,9s/^# \{0,1\}//p' "$0"
+}
+
+# Every script first switches to the tab CopyQ stores the clipboard in: scripts and the
+# CLI otherwise act on the first tab, which a user may have reordered or renamed.
+TAB_JS='var t = config("clipboard_tab"); if (t) tab(t);'
+
+# One line per history row: a dim register number, then the text. Non-text items
+# (images, ...) show their MIME type instead. Runs inside CopyQ's script engine.
+# shellcheck disable=SC2016  # JavaScript, not shell
+LIST_JS="$TAB_JS"'
+var MAX = 160, out = [];
+function esc(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+for (var i = 0, n = size(); i < n; ++i) {
+  var text = str(read(i)), line;
+  if (text.length) {
+    line = text.replace(/\r\n|\r|\n/g, "\u23ce").replace(/\t/g, " ").replace(/[\x00-\x1f\x7f]/g, "");
+    if (line.length > MAX) {
+      line = line.slice(0, MAX);
+      if (/[\ud800-\udbff]$/.test(line)) line = line.slice(0, -1);  /* never split an emoji */
+      line += "\u2026";
+    }
+    line = esc(line).replace(/\u23ce/g, "<span alpha=\"50%\">\u23ce</span>");  /* dim the ⏎ marks */
+  } else {
+    line = "<i>" + esc(str(read("?", i)).split("\n")[0] || "empty item") + "</i>";
+  }
+  var num = String(i);
+  while (num.length < 3) num = " " + num;
+  out.push("<span alpha=\"72%\">" + num + "</span>  " + line);   /* the secondary tone */
+}
+if (out.length) print(out.join("\n") + "\n");
+'
+
+# Removes every row it can (pinned rows throw and stay), bottom-up so indexes stay valid.
+CLEAR_JS="$TAB_JS"'
+var before = size();
+for (var i = before - 1; i >= 0; --i) { try { remove(i); } catch (e) {} }
+print(String(before - size()) + " " + String(size()));
+'
+
+cq() { timeout 10 copyq "$@"; }   # a wedged server must not hang the menu
+
+preview() {  # preview ROW_MARKUP → its text, unescaped, cut to ~90 chars, re-escaped (notify body)
+  # Replacements are quoted: bash 5.2's patsub_replacement turns a bare & into the match.
+  local s="${1#*</span>  }" dim='<span alpha="50%">⏎</span>'
+  s="${s//"$dim"/"⏎"}"; s="${s//<i>/}"; s="${s//<\/i>/}"
+  s="${s//&lt;/"<"}"; s="${s//&gt;/">"}"; s="${s//&amp;/"&"}"   # &amp; last: "&amp;lt;" stays text
+  [ "${#s}" -gt 90 ] && s="${s:0:90}…"                            # cut plain text, never an entity
+  s="${s//&/"&amp;"}"; s="${s//</"&lt;"}"; s="${s//>/"&gt;"}"
+  printf '%s' "$s"
+}
+
+ensure_server() {
+  if ! have copyq; then
+    spark_notify -u normal -i edit-paste "Clipboard history unavailable" "copyq is not installed (sudo apt install copyq)"
+    exit 1
+  fi
+  cq eval -- '1' >/dev/null 2>&1 && return 0
+  spark_log "copyq server not running; starting it"
+  # no window at the start: spark-autostart sets hide_main_window with disable_tray
+  setsid -f copyq --start-server hide >/dev/null 2>&1 </dev/null
+  local _
+  for _ in $(seq 50); do
+    cq eval -- '1' >/dev/null 2>&1 && return 0
+    sleep 0.1
+  done
+  spark_notify -u normal -i edit-paste "Clipboard history unavailable" "The copyq server did not start."
+  spark_log "copyq server did not start"
+  exit 1
+}
+
+rofi_theme() {  # path of clip.rasi: the ~/.config/rofi link, else the repo copy
+  local f
+  for f in "$HOME/.config/rofi/clip.rasi" "$SPARK/config/rofi/clip.rasi"; do
+    [ -r "$f" ] && { printf '%s\n' "$f"; return 0; }
+  done
+  return 1
+}
+
+menu() {
+  have rofi || { spark_notify "Clipboard history" "rofi is not installed (sudo apt install rofi)"; exit 1; }
+  ensure_server
+  local row=0 filter="" lines=() listing out rc idx theme base=() args
+  theme=$(rofi_theme) && base+=(-theme "$theme")
+  while :; do
+    args=("${base[@]}")
+    [ -n "$filter" ] && args+=(-filter "$filter")
+    listing=$(cq eval -- "$LIST_JS") || { spark_notify "Clipboard history" "copyq could not list the history."; exit 1; }
+    lines=()
+    [ -n "$listing" ] && mapfile -t lines <<<"$listing"
+    if [ "${#lines[@]}" -eq 0 ]; then
+      spark_notify -u low -i edit-paste "Clipboard history is empty" "Copy something first."
+      exit 0
+    fi
+    [ "$row" -lt "${#lines[@]}" ] || row=$(( ${#lines[@]} - 1 ))
+    # rofi prints "index<TAB>search text", so a removal can reopen the menu where it was.
+    # Shift+Delete is rofi's delete-entry key (history in drun/run); this menu takes it
+    # over as custom key 1 and unbinds the original so the two cannot collide. The mode
+    # keys (Ctrl+h/l) are unbound too: a dmenu has one page, and they would close it.
+    out=$(rofi -dmenu -i -markup-rows -no-custom -format $'i\tf' \
+      -p clipboard -selected-row "$row" \
+      -mesg "<b>⏎</b> copy  ·  <b>shift+del</b> remove  ·  <b>esc</b> close" \
+      -kb-delete-entry "" -kb-custom-1 "Shift+Delete" -kb-mode-next "" -kb-mode-previous "" \
+      "${args[@]}" <<<"$listing")
+    rc=$?
+    idx="${out%%$'\t'*}"
+    if ! [[ "$idx" =~ ^[0-9]+$ ]] || [ "$idx" -ge "${#lines[@]}" ]; then
+      exit 0   # Esc, or rofi could not start
+    fi
+    case "$rc" in
+      0)   # select() puts the item on the clipboard (and CopyQ moves it to the top)
+        if cq eval -- "$TAB_JS select($idx);" >/dev/null 2>&1; then
+          spark_notify -u low -t 2500 -i edit-paste "Copied to clipboard" "$(preview "${lines[$idx]}")"
+        else
+          spark_notify "Clipboard history" "copyq could not select row $idx."
+        fi
+        exit 0
+        ;;
+      10)
+        cq eval -- "$TAB_JS try { remove($idx); } catch (e) {}" >/dev/null 2>&1   # pinned: stays
+        row="$idx"
+        filter="${out#*$'\t'}"
+        ;;
+      *) exit 0 ;;
+    esac
+  done
+}
+
+clear_history() {
+  ensure_server
+  local res removed left
+  res=$(cq eval -- "$CLEAR_JS") || { spark_notify "Clipboard history" "copyq could not clear the history."; exit 1; }
+  read -r removed left <<<"$res"
+  if [ "${left:-0}" -gt 0 ]; then
+    spark_notify -u low -i edit-clear-all "Clipboard history cleared" "${removed:-0} removed, ${left} pinned kept."
+  else
+    spark_notify -u low -i edit-clear-all "Clipboard history cleared" "${removed:-0} items removed."
+  fi
+  spark_log "clipboard history cleared (${removed:-0} removed)"
+}
+
+case "${1:-menu}" in
+  menu) menu ;;
+  clear) clear_history ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

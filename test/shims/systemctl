@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Test shim for systemctl (put first on PATH by lint.sh and scenario.sh, container only).
+# The container has no systemd user manager, so the real systemctl would always fail. This
+# records each call in $SPARK_TEST_LOG/systemctl.log (scenario.sh checks that
+# spark-session started its target) and answers like an idle, healthy user manager.
+log="${SPARK_TEST_LOG:-${TMPDIR:-/tmp}}/systemctl.log"
+printf '%s systemctl %s\n' "$(date +%T.%3N)" "$*" >>"$log" 2>/dev/null
+for arg in "$@"; do
+  case "$arg" in
+    is-active) echo inactive; exit 3 ;;   # nothing runs under the fake manager
+    is-enabled) echo disabled; exit 1 ;;
+    is-failed) echo inactive; exit 1 ;;
+  esac
+done
+exit 0

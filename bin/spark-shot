@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# spark-shot: screenshots with maim (PrtSc, Shift+PrtSc, Super+PrtSc, Super+y, Super+Shift+y).
+SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
+# shellcheck source=../lib/spark.sh
+. "$SPARK/lib/spark.sh"
+set -u -o pipefail
+
+usage() {
+  cat <<'EOF'
+usage: spark-shot full|region|window [--clip]
+
+  full      the whole screen (every monitor)
+  region    drag a rectangle, or click a window (Esc or right-click cancels)
+  window    the focused window
+  --clip    clipboard only, no file
+
+Files go to $SCREENSHOT_DIR (spark.conf) as Screenshot_YYYY-mm-dd_HH-MM-SS.png. The image is
+always copied to the clipboard as image/png.
+EOF
+}
+
+mode="" clip=0
+for arg in "$@"; do
+  case "$arg" in
+    full|region|window) mode="$arg" ;;
+    --clip) clip=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+[ -n "$mode" ] || { usage >&2; exit 2; }
+
+if ! have maim; then
+  spark_notify -i dialog-warning "maim is not installed" "Install it with: sudo apt install maim"
+  exit 1
+fi
+if [ "$clip" = 1 ] && ! have xclip; then              # say so before anyone drags a region
+  spark_notify -i dialog-warning "xclip is not installed" "Install it with: sudo apt install xclip"
+  exit 1
+fi
+
+png_size() {  # png_size FILE → "W×H" read from the PNG header
+  local w h
+  read -r w h < <(od -An -tu4 --endian=big -j16 -N8 "$1" 2>/dev/null)
+  [ -n "${h:-}" ] && printf '%s×%s' "$w" "$h"
+}
+
+focused_window() {  # focused_window → X id of the focused window
+  local wid=""
+  have xdotool && wid=$(xdotool getactivewindow 2>/dev/null)
+  if [ -z "$wid" ] && have jq; then
+    wid=$(i3-msg -t get_tree 2>/dev/null |
+      jq -r 'first(.. | objects | select(.focused == true and .window != null) | .window) // empty' 2>/dev/null)
+  fi
+  [ -n "$wid" ] && printf '%s\n' "$wid"
+}
+
+notify_open() {  # notify_open FILE SUMMARY BODY → clicking the notification opens FILE
+  have notify-send || return 0
+  (
+    action=$(timeout 300 notify-send -a spark-desktop -i "$1" -A default=Open "$2" "$3" 2>/dev/null)
+    if [ "$action" = default ] && have xdg-open; then exec xdg-open "$1"; fi
+  ) >/dev/null 2>&1 </dev/null &
+}
+
+# --- where the image goes -------------------------------------------------------------
+if [ "$clip" = 1 ]; then
+  out="$SPARK_RUN/screenshot-clip.png"              # tmpfs; replaced by the next --clip shot
+else
+  dir="${SCREENSHOT_DIR:-$HOME/Pictures/Screenshots}"
+  if ! mkdir -p "$dir" 2>/dev/null; then
+    spark_notify -u critical "Screenshot failed" "Cannot create $dir (SCREENSHOT_DIR in spark.conf)."
+    exit 1
+  fi
+  base="$dir/Screenshot_$(date +%Y-%m-%d_%H-%M-%S)"
+  out="$base.png"
+  n=2
+  while [ -e "$out" ]; do out="${base}_$n.png"; n=$((n + 1)); done
+fi
+
+# --- capture ---------------------------------------------------------------------------
+args=(-u -f png)                                    # -u: leave the mouse cursor out
+case "$mode" in
+  region)
+    spark_theme_load "$THEME" 2>/dev/null || true
+    accent="${T_accent:-#bb9af7}"
+    if spark_running picom; then
+      args+=(-s -l -c "$(spark_hex_rgbf "$accent" 0.22)")   # translucent accent fill
+    else
+      args+=(-s -b 2 -c "$(spark_hex_rgbf "$accent" 1)")    # no compositor, no alpha: outline
+    fi ;;
+  window)
+    if ! wid=$(focused_window); then
+      spark_notify -u low "No focused window" "Focus a window first, or use full or region."
+      exit 1
+    fi
+    args+=(-i "$wid") ;;
+esac
+
+tmp="$out.part"
+# The timeout guards the selection: if slop ever stops reacting (Esc and right-click both
+# lost), killing maim is the only way to give the keyboard and pointer back.
+err=$(timeout -k 2 60 maim "${args[@]}" "$tmp" 2>&1 >/dev/null)
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  rm -f "$tmp"
+  if [ "$mode" = region ]; then
+    case "$rc:$err" in
+      *ancel*) exit 0 ;;                            # Esc or right-click: changed your mind
+      124:*|137:*)
+        spark_log "region selection timed out after 60 s"
+        spark_notify -u low "Screenshot cancelled" "The selection timed out after a minute."
+        exit 0 ;;
+    esac
+  fi
+  spark_log "$mode screenshot failed ($rc): $err"
+  spark_notify -u critical -i dialog-error "Screenshot failed" "$(printf '%s' "$err" | tail -n 1)"
+  exit 1
+fi
+mv -f "$tmp" "$out"
+size=$(png_size "$out")
+
+copied=0
+if have xclip && xclip -selection clipboard -t image/png -i "$out" >/dev/null 2>&1; then
+  copied=1
+fi
+
+if [ "$clip" = 1 ]; then
+  if [ "$copied" = 1 ]; then
+    spark_notify -u low -i "$out" "Screenshot copied" "${size:+$size image }in the clipboard"
+  else
+    spark_notify -u critical -i dialog-error "Screenshot not copied" "xclip is not installed (sudo apt install xclip)."
+    exit 1
+  fi
+else
+  # dunst renders Pango markup; the long file name goes on its own, smaller line.
+  body="${size:-Image}"
+  if [ "$copied" = 1 ]; then body="$body · in the clipboard"; fi
+  notify_open "$out" "Screenshot saved" "$body"$'\n'"<small>${out##*/}</small>"
+fi
+exit 0

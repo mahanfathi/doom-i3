@@ -1,0 +1,113 @@
+# Vim keys in the desktop's apps: the "apps" page of the Super+/ cheatsheet.
+# Rofi: the vim keys from config/rofi/config.rasi (rofi 1.7.5). Zathura 0.5.4: zathura(1),
+# plus "i" from config/zathura/zathurarc. Ranger 1.9.3: its default rc.conf. btop 1.3.0:
+# its help screen with vim_keys = True (h and k become Shift+H help and Shift+K kill).
+# nsxiv: nsxiv(1). CopyQ 7.1.0: its vi navigation (Preferences > General).
+# cava 0.7.4: cava -h. spark-fetch: spark-fetch -h. The theme and wallpaper pickers and the
+# power menu: the keys bin/spark-theme, bin/spark-wallpaper and bin/spark-power give rofi.
+#
+# Format: category<TAB>keys<TAB>description[<TAB>extra search words]
+# Lines starting with # are comments. Keys are shown exactly as written here.
+
+Rofi menus	Ctrl+J / Ctrl+K	Next / previous row	down up arrows ctrl+n ctrl+p vim
+Rofi menus	Ctrl+D / Ctrl+U	Page down / up	pgdn pgup
+Rofi menus	Ctrl+L / Ctrl+H	Next / previous page or mode	tab ctrl+tab shift+right shift+left
+Rofi menus	Home / End	First / last row
+Rofi menus	Enter	Run the selected row	accept ctrl+m
+Rofi menus	Ctrl+Enter	Use the text as typed, not the selected row	custom accept
+Rofi menus	Ctrl+W	Delete the word before the cursor	ctrl+backspace
+Rofi menus	Ctrl+A / Ctrl+E	Cursor to the start / end of the input
+Rofi menus	Ctrl+V / Insert	Paste the clipboard
+Rofi menus	Shift+Delete	Forget the history entry (apps, run); in the windows tab it closes the window	remove kill
+Rofi menus	Super+1…0	Run row 1…10 directly	select
+Rofi menus	` (backtick)	Toggle case-sensitive search	grave
+Rofi menus	Esc / Ctrl+[	Close the menu	cancel quit ctrl+g
+Rofi menus	← / →, Ctrl+H / Ctrl+L	Previous / next card in the theme and wallpaper pickers	grid left right
+Rofi menus	← / →, Ctrl+H / Ctrl+L, Tab	Previous / next button in the power menu	lock logout reboot
+
+Zathura (PDF)	j / k / h / l	Scroll down / up / left / right	vim
+Zathura (PDF)	J / K	Next / previous page	pgdn pgup
+Zathura (PDF)	Ctrl+D / Ctrl+U	Half a page down / up	scroll
+Zathura (PDF)	Space / Shift+Space	A full screen down / up	scroll
+Zathura (PDF)	gg / G / {n}G	First / last / nth page	goto
+Zathura (PDF)	/ then n / N	Search the text, next / previous match	find
+Zathura (PDF)	+ / - / =	Zoom in / out / original size	zoom
+Zathura (PDF)	a / s	Fit the page / fit the width	zoom
+Zathura (PDF)	d	Two pages side by side	dual
+Zathura (PDF)	r	Rotate by 90°
+Zathura (PDF)	i / Ctrl+R	Toggle dark recolouring	recolor invert night
+Zathura (PDF)	Tab	Table of contents	index outline toc
+Zathura (PDF)	f / F	Follow a link / show where it goes	hint
+Zathura (PDF)	m{x} / '{x}	Set / jump to quickmark x	bookmark
+Zathura (PDF)	Ctrl+O / Ctrl+I	Back / forward through jumps
+Zathura (PDF)	F5 / F11	Presentation / fullscreen	slides
+Zathura (PDF)	R	Reload the document
+Zathura (PDF)	q	Quit
+
+Ranger (files)	h / l	Parent directory / open	back enter vim
+Ranger (files)	j / k	Down / up
+Ranger (files)	gg / G	Top / bottom of the list
+Ranger (files)	J / K	Half a page down / up	ctrl+d ctrl+u
+Ranger (files)	H / L	Back / forward in history
+Ranger (files)	gh / g/	Go home / to /	cd
+Ranger (files)	Space / v / V	Mark a file / invert all marks / mark a range	select visual
+Ranger (files)	yy / dd / pp	Copy / cut / paste	yank
+Ranger (files)	dD	Delete (asks first)	remove rm
+Ranger (files)	cw / A	Rename / rename with the cursor at the end	mv
+Ranger (files)	/ then n / N	Search, next / previous match	find
+Ranger (files)	f	Find as you type (opens a lone match)	filter
+Ranger (files)	zh	Show / hide dotfiles	hidden ctrl+h backspace
+Ranger (files)	r	Open with a chosen program
+Ranger (files)	E / i	Edit in $EDITOR / view in the pager	vim
+Ranger (files)	yp	Copy the file's path	clipboard yank
+Ranger (files)	S	Shell in this directory (exit to come back)	terminal
+Ranger (files)	m{x} / '{x}	Bookmark / jump to bookmark x
+Ranger (files)	gn / gt / gT	New tab / next tab / previous tab	ctrl+n tabs
+Ranger (files)	q	Quit
+
+btop (monitor)	j / k	Select a process below / above	arrows vim
+btop (monitor)	h / l	Previous / next sort column	sort
+btop (monitor)	g / G	First / last page of processes	home end
+btop (monitor)	Enter	Details of the selected process
+btop (monitor)	f or /	Filter processes (Delete clears it)	search
+btop (monitor)	e	Tree view	tree
+btop (monitor)	r	Reverse the sort order
+btop (monitor)	t / Shift+K	Terminate (SIGTERM) / kill (SIGKILL) it	kill signal
+btop (monitor)	s	Send it a signal of your choice
+btop (monitor)	1 / 2 / 3 / 4	Show / hide the CPU / memory / network / process box	boxes
+btop (monitor)	p / Shift+P	Next / previous layout preset
+btop (monitor)	Esc / m	Main menu
+btop (monitor)	o	Options
+btop (monitor)	Shift+H / ?	Help
+btop (monitor)	q	Quit
+
+nsxiv (images)	n / p	Next / previous image	space backspace
+nsxiv (images)	g / G	First / last image
+nsxiv (images)	Enter	Thumbnails ↔ single image	gallery grid
+nsxiv (images)	h / j / k / l	Pan the image (thumbnails: move)	scroll vim
+nsxiv (images)	+ / - / =	Zoom in / out / 100 %	zoom
+nsxiv (images)	W / e / E	Fit the window / its width / its height	zoom
+nsxiv (images)	< / >	Rotate left / right	rotate
+nsxiv (images)	| / _	Flip horizontally / vertically	mirror
+nsxiv (images)	f / b	Fullscreen / status bar
+nsxiv (images)	s	Slideshow	presentation
+nsxiv (images)	m	Mark the image	select
+nsxiv (images)	D	Drop the image from the list	remove
+nsxiv (images)	q	Quit
+
+CopyQ (clipboard)	j / k	Next / previous item	down up vim
+CopyQ (clipboard)	g / G	First / last item
+CopyQ (clipboard)	Ctrl+D / Ctrl+U	Page down / up
+CopyQ (clipboard)	l / Enter	Use the selected item (copy and paste it)	activate
+CopyQ (clipboard)	/	Search the history	filter find
+CopyQ (clipboard)	x	Delete the item	remove
+CopyQ (clipboard)	h	Previous tab
+CopyQ (clipboard)	Esc / Ctrl+[	Back, then close the window
+
+cava (visualizer)	↑ / ↓	More / less sensitive	sensitivity louder quieter
+cava (visualizer)	← / →	Fewer / more bars	width
+cava (visualizer)	r	Reload the config	theme colours refresh
+cava (visualizer)	c	Reload the colours only	theme
+cava (visualizer)	q	Quit	close exit
+
+spark-fetch (system info)	q / Esc / Enter	Close the card	quit exit

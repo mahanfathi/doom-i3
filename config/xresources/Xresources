@@ -1,0 +1,17 @@
+! spark-desktop: X resources for the i3 session (Xft fonts and the X cursor).
+! Not linked anywhere: spark-session (before i3 starts, so i3 sees them) and
+! spark-autostart (on every i3 reload) merge it with `xrdb -nocpp -merge`, so there is no
+! cpp here (no #include or #define). Terminal and nsxiv colours come from the generated
+! config/xresources/colors, merged right after this file. GNOME never reads either file.
+
+! 96 DPI and scale 1.0: both monitors are about 110 DPI, so the default size reads well.
+Xft.dpi:        96
+Xft.antialias:  true
+Xft.hinting:    true
+Xft.hintstyle:  hintslight
+Xft.rgba:       rgb
+Xft.lcdfilter:  lcddefault
+
+! Same cursor as GNOME (and as Gtk/CursorTheme* in config/xsettingsd).
+Xcursor.theme:  Yaru
+Xcursor.size:   24

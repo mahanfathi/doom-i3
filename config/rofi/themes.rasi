@@ -1,0 +1,70 @@
+/* themes.rasi: the theme picker (`spark-theme` with no arguments, or `spark-theme pick`).
+ *
+ * A grid of preview cards in the spark.rasi family. spark-theme draws a 192 px card per
+ * theme (its backdrop or picture, a floating bar, a focused window, the 16 terminal
+ * colours) into ~/.cache/spark-desktop/swatches/ and hands it to rofi as the row's icon;
+ * the theme's name sits under its card. The current theme is rofi's "active" row: an
+ * accent2 name with a check mark. spark-theme sets the rows on screen (1 or 2, from the
+ * number of themes; more themes page) and passes the footer of key hints. Without PIL
+ * there are no cards, and spark-theme turns this into a one-column list (-theme-str).
+ * Keys: Ctrl+h/l, Left/Right or Tab move between cards, Ctrl+j/k or Up/Down by row;
+ * type to filter; Enter applies; Esc closes.
+ */
+
+@import "spark.rasi"
+
+window {
+    /* 4 cards of 208 px (192 px picture + 2 x 6 px padding + 2 x 2 px ring), 3 gaps of
+     * 12 px, the window's padding (2 x 16 px) and border (2 x 2 px): 904 px. The sizes
+     * here add up to it: change them together, and SWATCH_PX in bin/spark-theme. */
+    width:    904px;
+    children: [ mainbox ];
+}
+
+mainbox {
+    children: [ inputbar, listview, message ];
+}
+
+textbox-prompt-icon {
+    content: "󰏘";   /* palette */
+}
+
+entry {
+    placeholder: "Filter themes…";
+}
+
+/* ---- the grid --------------------------------------------------------------------- */
+
+listview {
+    columns:       4;
+    lines:         2;            /* spark-theme sets 1 or 2 */
+    flow:          horizontal;   /* left to right, then the next row */
+    fixed-columns: true;         /* filtering never stretches the cards */
+    fixed-height:  false;        /* one theme left after filtering: one row */
+    spacing:       12px;
+}
+
+element {
+    orientation: vertical;       /* the family's grid: picture on top, the same ring */
+    children:    [ element-icon, element-text ];
+    padding:     6px 6px 8px 6px;
+    spacing:     8px;
+    /* concentric with the card: its 8 px corner plus the 6 px padding */
+    border-radius: 14px;
+}
+
+/* The label of the selected card is plain @fg even for the current theme (the family
+ * keeps accent2 on selected active rows): the ring shows the selection, the check mark
+ * shows the current theme, and gruvbox's muted accent2 reads dim on the accent fill. */
+element selected.active {
+    text-color: @fg;
+}
+
+element-icon {
+    size:             192px;     /* = SWATCH_PX in bin/spark-theme: drawn 1:1, never rescaled */
+    horizontal-align: 0.5;
+}
+
+element-text {
+    horizontal-align: 0.5;
+}

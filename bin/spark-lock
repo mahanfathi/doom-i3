@@ -1,0 +1,405 @@
+#!/usr/bin/env bash
+# spark-lock: the lock screen. A big clock in a glowing ring (an "eclipse") over the
+# darkened wallpaper.
+#   spark-lock            lock now (Super+Shift+x, System mode, power menu, xss-lock)
+#   spark-lock --notify   xss-lock's notifier: "Locking in 15 s" until the user is back
+#
+# LOCK_STYLE (spark.conf) picks the background: wallpaper (the default) =
+# ~/.cache/spark-desktop/lock.png, the wallpaper darkened and softly blurred (spark-wallpaper
+# writes it; blur while it is missing); blur = the desktop, blurred far past reading and
+# graded into the theme's colours; pixel = the v1 pixelated screenshot. Unknown values mean
+# wallpaper. Each screen gets its own clock, date, hostname and ring, centred on it, so
+# the lock reads the same whichever monitor you look at.
+#
+# Locker: the vendored i3lock-color (vendor/bin, via spark_vendor_bin) when it runs here
+# and /etc/pam.d/i3lock (its PAM service) exists, else the apt i3lock. If i3lock-color
+# ends with an error or a crash instead of an unlock, plain i3lock locks again at once:
+# the screen is never left unlocked. A locker that cannot grab the keyboard (a menu or
+# prompt holds it) is retried for 2 minutes. HUP, INT, TERM and KILL from outside count
+# as an unlock (KILL is the rescue over SSH), except a KILL by the OOM killer.
+#
+# Notifications are paused while locked (nothing private pops up over the lock screen) and
+# do-not-disturb is restored to whatever it was afterwards.
+SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
+# shellcheck source=../lib/spark.sh
+. "$SPARK/lib/spark.sh"
+set -u -o pipefail
+
+FONT="JetBrainsMono Nerd Font"
+LOCK_PNG="${XDG_CACHE_HOME:-$HOME/.cache}/spark-desktop/lock.png"
+BOLT=$'\xf3\xb0\x89\x81'   # nf-md-flash U+F0241, the bar's launcher glyph
+
+usage() { echo "usage: spark-lock [--notify]   (background: LOCK_STYLE=wallpaper|blur|pixel in spark.conf)"; }
+
+# ------------------------------------------------------------------ xss-lock's notifier
+close_notification() {  # close_notification ID → withdraw a notification we posted
+  if [ -z "${1:-}" ] || ! have dbus-send; then return 0; fi
+  dbus-send --session --type=method_call --dest=org.freedesktop.Notifications \
+    /org/freedesktop/Notifications org.freedesktop.Notifications.CloseNotification "uint32:$1" >/dev/null 2>&1
+}
+
+pending() {
+  local id="" sleeper=""
+  have notify-send || exit 0
+  id=$(notify-send -a spark-desktop -u low -t 15000 -p -i "$(spark_notify_icon system-lock-screen)" \
+    "Locking in 15 s" "Move the mouse or press a key to stay unlocked." 2>/dev/null)
+  # xss-lock sends SIGHUP when the user is back and SIGTERM when the locker starts; either
+  # way the warning has done its job.
+  trap 'close_notification "$id"; [ -n "$sleeper" ] && kill "$sleeper" 2>/dev/null; exit 0' HUP TERM INT
+  sleep 15 &
+  sleeper=$!
+  wait "$sleeper"
+}
+
+# ------------------------------------------------------------------ screens and colours
+ROOT_W=0 ROOT_H=0 MONS=() SF=100   # root size, monitors ("W H X Y"), Xft.dpi/96 in %
+
+geometry() {  # → ROOT_W ROOT_H MONS SF; false when the screen size cannot be found
+  local w h x y dpi="" mon
+  if have xrandr; then
+    # " 0: +*USB-C-2 3440/800x1440/335+0+0  USB-C-2"  →  "3440 1440 0 0"
+    while read -r w h x y; do
+      MONS+=("$w $h $x $y")
+    done < <(xrandr --listactivemonitors 2>/dev/null |
+             sed -nE 's#^ *[0-9]+: +[^ ]+ ([0-9]+)/[0-9]+x([0-9]+)/[0-9]+\+([0-9]+)\+([0-9]+).*#\1 \2 \3 \4#p')
+  fi
+  if have xwininfo; then
+    read -r ROOT_W ROOT_H < <(xwininfo -root 2>/dev/null |
+      awk '/^ *Width:/ { w = $2 } /^ *Height:/ { h = $2 } END { print w + 0, h + 0 }')
+  fi
+  if [ "$ROOT_W" -le 0 ] || [ "$ROOT_H" -le 0 ]; then   # no xwininfo: the monitors' extent
+    ROOT_W=0 ROOT_H=0
+    for mon in "${MONS[@]}"; do
+      read -r w h x y <<<"$mon"
+      [ $((x + w)) -gt "$ROOT_W" ] && ROOT_W=$((x + w))
+      [ $((y + h)) -gt "$ROOT_H" ] && ROOT_H=$((y + h))
+    done
+  fi
+  [ "$ROOT_W" -gt 0 ] && [ "$ROOT_H" -gt 0 ] || return 1
+  [ "${#MONS[@]}" -gt 0 ] || MONS=("$ROOT_W $ROOT_H 0 0")
+  # i3lock-color scales its sizes by Xft.dpi/96 (the session sets 96, i.e. 100 %).
+  have xrdb && dpi=$(xrdb -query 2>/dev/null | awk '$1 == "Xft.dpi:" { printf "%d", $2 + 0.5; exit }')
+  case "$dpi" in ''|*[!0-9]*|0) ;; *) SF=$((dpi * 100 / 96)) ;; esac
+  return 0
+}
+
+hex() { local v="T_$1"; v="${!v:-#000000}"; printf '%s' "${v#\#}"; }   # theme key → rrggbb
+
+colour_math() {  # colour_math MODE A B C T: mix → (1−T)·A + T·B; readable → A moved toward B
+                 # until its contrast on C reaches T (muted text that still meets §17.1)
+  awk -v mode="$1" -v a="$(hex "$2")" -v b="$(hex "$3")" -v c="$(hex "$4")" -v t="$5" '
+    function ch(s, i) { return index("0123456789abcdef", substr(tolower(s), i, 1)) - 1 }
+    function byte(s, i) { return ch(s, i) * 16 + ch(s, i + 1) }
+    function lin(v) { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ^ 2.4 }
+    function lum(r, g, b) { return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b) }
+    function at(k, i) { return byte(a, i) + (byte(b, i) - byte(a, i)) * k }
+    BEGIN {
+      k = t
+      if (mode == "readable") {
+        lb = lum(byte(c, 1), byte(c, 3), byte(c, 5))
+        if (lb < 0.02) lb = 0.02         # the disc under the text is never darker than this
+        for (k = 0; k < 1; k += 0.05)
+          if ((lum(at(k, 1), at(k, 3), at(k, 5)) + 0.05) / (lb + 0.05) >= t) break
+        if (k > 1) k = 1
+      }
+      printf "%02x%02x%02x", at(k, 1) + 0.5, at(k, 3) + 0.5, at(k, 5) + 0.5
+    }'
+}
+
+# ------------------------------------------------------------------ the picture behind the lock
+# The heavy part runs at 1/16 of the size (1/20 for pixel): the blur that makes text
+# unreadable, a saturation lift, the theme grade (every pixel mapped between bg_dark and a
+# dim theme ceiling, so even a white page behind the clock ends up a dark, theme-tinted
+# blur) and the vignette. One upscale per monitor, then the eclipse, drawn at 1/8 in a
+# square around the ring: an accent2 corona, then a dark disc over it, so the light only
+# spills outward and the clock always sits on a dark ground. Written as raw RGB (both
+# lockers read it with --raw: no PNG encode or decode). About 0.2 s at 3440x1440.
+IMG="" IMG_ARGS=() IM=()   # the image, the locker arguments that show it, convert's argv
+ECLIPSE=0                  # 1: draw the corona and disc (only under i3lock-color's ring)
+RING_R=264                 # ring radius in px for a 1440-px screen; set by color_args
+
+vignette() {  # vignette W H → a mask: 1 in the middle, ~0.7 at the edges, ~0.45 in the corners
+  IM+=(\( -size 362x362 radial-gradient:white-black -gravity center -crop 256x256+0+0 +repage
+          +gravity -negate -evaluate pow 2 -evaluate multiply 0.55 -negate -resize "${1}x${2}!" \))
+}
+
+eclipse() {  # eclipse W H → draw the corona and the disc on the current W×H monitor image
+  local w="$1" h="$2" rp s q c r off
+  rp=$((RING_R * SF / 100))                 # the ring's radius on screen
+  s=$((rp * 44 / 10 / 8 * 8))               # a square around it, a multiple of 8
+  q=$((s / 8)) c=$((s / 16)) r=$((rp / 8))  # the same at 1/8: size, centre, radius
+  off=$(printf '%+d%+d' $((w / 2 - s / 2)) $((h / 2 - s / 2)))
+  IM+=(
+    # the corona: a wide halo plus a tight bloom along the ring
+    \( -size "${q}x${q}" xc:black -fill none -stroke white -strokewidth "$((r / 10 + 1))"
+       -draw "circle $c,$c $((c + r * 110 / 100)),$c" -blur "0x$((r * 3 / 10 + 1))"
+       -auto-level -evaluate multiply 0.30
+       \( -size "${q}x${q}" xc:white -fill black -draw "circle $c,$c $((c + r)),$c" -blur 0x1 \)
+       -compose multiply -composite                # the halo only shines outward
+       \( -size "${q}x${q}" xc:black -fill none -stroke white -strokewidth 2
+          -draw "circle $c,$c $((c + r)),$c" -blur 0x1.5 -auto-level -evaluate multiply 0.38 \)
+       -compose plus -composite +level-colors "black,#$(hex accent2)" -resize "${s}x${s}!" \)
+    -geometry "$off" -compose screen -composite
+    # the disc over it: everything under the clock, corona included, sinks to 30 %
+    \( -size "${q}x${q}" xc:white -fill 'gray(30%)' -draw "circle $c,$c $((c + r)),$c"
+       -blur "0x$((r * 6 / 100 + 1))" -resize "${s}x${s}!" \)
+    -geometry "$off" -compose multiply -composite
+  )
+}
+
+build_image() {  # build_image STYLE OUT → OUT as raw RGB of the root size; 0 ok, 2 no lock.png
+  local style="$1" out="$2" mon w h x y lw lh div=16 src="" grade
+  have convert || return 1
+  if [ "$style" = wallpaper ]; then
+    src="$LOCK_PNG"
+    [ -s "$src" ] && [ -r "$src" ] || return 2
+  else
+    have maim || return 1
+  fi
+  [ "$style" = pixel ] && div=20
+  grade=(-modulate "100,150" +level-colors "#$(hex bg_dark),#$(colour_math mix bg_dark fg bg_dark 0.30)")
+  IM=(convert -respect-parentheses)
+  if [ -n "$src" ]; then IM+=("$src"); else IM+=(bmp:-); fi
+  IM+=(-write mpr:src +delete -size "${ROOT_W}x${ROOT_H}" "xc:#$(hex bg_dark)")
+  for mon in "${MONS[@]}"; do
+    read -r w h x y <<<"$mon"
+    lw=$(((w + div - 1) / div)) lh=$(((h + div - 1) / div))
+    case "$style" in
+      blur)
+        IM+=(\( mpr:src -crop "${w}x${h}+${x}+${y}" +repage -scale "${lw}x${lh}!" -blur 0x5 "${grade[@]}")
+        vignette "$lw" "$lh"
+        IM+=(-compose multiply -composite -resize "${w}x${h}!") ;;
+      pixel)
+        IM+=(\( mpr:src -crop "${w}x${h}+${x}+${y}" +repage -scale "${lw}x${lh}!" "${grade[@]}")
+        vignette "$lw" "$lh"
+        IM+=(-compose multiply -composite -scale "${w}x${h}!") ;;
+      wallpaper)   # lock.png is darkened and blurred already: fill the monitor, keep its detail
+        IM+=(\( mpr:src -resize "${w}x${h}^" -gravity center -extent "${w}x${h}" +gravity)
+        vignette "$w" "$h"
+        IM+=(-compose multiply -composite) ;;
+    esac
+    [ "$ECLIPSE" = 1 ] && eclipse "$w" "$h"
+    IM+=(\) -geometry "+${x}+${y}" -compose over -composite)
+  done
+  # ordered dither to 8 bits: no banding in the dark gradients (~5 ms)
+  IM+=(-ordered-dither "o4x4,256" -depth 8 "rgb:$out")
+  # timeout: a wedged screenshot or convert must never hold up the lock
+  if [ -n "$src" ]; then
+    timeout 4 "${IM[@]}" 2>/dev/null
+  else
+    timeout 2 maim -u -f bmp 2>/dev/null | timeout 4 "${IM[@]}" 2>/dev/null
+  fi || { rm -f "$out"; return 1; }
+  [ "$(stat -c %s "$out" 2>/dev/null)" = "$((ROOT_W * ROOT_H * 3))" ] || { rm -f "$out"; return 1; }
+}
+
+background() {  # background STYLE → IMG / IMG_ARGS (both empty: a plain bg_dark screen)
+  local style="$1" t0 rc
+  t0=$(date +%s%N)
+  case "$style" in blur|wallpaper|pixel) ;; *) style=wallpaper ;; esac
+  IMG="$SPARK_RUN/lock-$$.rgb"
+  build_image "$style" "$IMG"
+  rc=$?
+  if [ "$rc" -ne 0 ] && [ "$style" = wallpaper ]; then   # no lock.png (yet), or a bad one: blur
+    [ "$rc" -eq 2 ] || spark_log "lock: $LOCK_PNG could not be read; blur instead"
+    style=blur
+    build_image blur "$IMG"
+    rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    spark_log "lock: no $style background (maim/convert missing or failed); plain colour"
+    IMG="" IMG_ARGS=()
+    return 1
+  fi
+  IMG_ARGS=(-i "$IMG" "--raw=${ROOT_W}x${ROOT_H}:rgb")
+  spark_log "lock: $style background in $((($(date +%s%N) - t0) / 1000000)) ms"
+}
+
+# ------------------------------------------------------------------ i3lock-color's look
+COLOR_ARGS=()
+color_args() {  # → COLOR_ARGS, sized for the smallest screen (all lengths from a 1440-px design)
+  local k=100 m w h mon host muted info urgent warn
+  for mon in "${MONS[@]}"; do
+    read -r w h _ _ <<<"$mon"
+    m=$h; [ "$w" -lt "$m" ] && m=$w
+    [ $((m * 100 / 1440)) -lt "$k" ] && k=$((m * 100 / 1440))
+  done
+  [ "$k" -lt 55 ] && k=55
+  RING_R=$((264 * k / 100))
+  px() { echo $(($1 * k / 100)); }
+  host="${HOSTNAME:-$(uname -n)}"
+  host="${host%%.*}"
+  # Text colours that fall short of 4.5:1 inside the disc move toward fg until they do
+  # (DESIGN §17.1); the ring and its arcs keep the theme's own colours.
+  muted=$(colour_math readable muted fg bg_dark 4.5)
+  info=$(colour_math readable info fg bg_dark 5)
+  urgent=$(colour_math readable urgent fg bg_dark 5)
+  warn=$(colour_math readable warn fg bg_dark 5)
+  COLOR_ARGS=(
+    -n -e -f -c "$(hex bg_dark)ff"
+    # the ring: accent2 at rest, accent per key, warn for backspace, info verifying, urgent wrong
+    --indicator --radius "$RING_R" --ring-width "$(px 5)"
+    --inside-color 00000000 --line-uses-inside --separator-color 00000000
+    --ring-color "$(hex accent2)b0" --keyhl-color "$(hex accent)ff" --bshl-color "$(hex warn)ff"
+    --insidever-color "$(hex info)14" --ringver-color "$(hex info)ff"
+    --insidewrong-color "$(hex urgent)14" --ringwrong-color "$(hex urgent)ff"
+    # the texts, top to bottom: hostname, clock, date, status, modifiers (Caps Lock)
+    --greeter-text "$BOLT $host" --greeter-font "$FONT:style=Medium" --greeter-size "$(px 17)"
+    --greeter-color "${muted}ff" --greeter-pos "ix:iy-$(px 134)"
+    --clock --force-clock --time-str "%H:%M" --date-str "%A, %-d %B"
+    --time-font "$FONT:style=ExtraLight" --time-size "$(px 120)" --time-color "$(hex fg)ff"
+    --date-font "$FONT:style=Medium" --date-size "$(px 25)" --date-color "$(hex fg_dim)ff"
+    --verif-text "verifying…" --wrong-text "wrong password" --noinput-text "nothing to delete"
+    --lock-text "locking…" --lockfailed-text "lock failed"
+    --verif-font "$FONT:style=Medium" --wrong-font "$FONT:style=Medium"
+    --verif-size "$(px 20)" --wrong-size "$(px 20)" --modif-size "$(px 15)"
+    --verif-color "${info}ff" --wrong-color "${urgent}ff" --modif-color "${warn}ff"
+    --ind-pos "x+w/2:y+h/2" --time-pos "ix:iy+$(px 42)" --date-pos "ix:ty+$(px 62)"
+    --status-pos "ix:iy+$(px 178)" --verif-pos "ix:iy+$(px 178)" --wrong-pos "ix:iy+$(px 178)"
+    --modif-pos "ix:iy+$(px 210)"
+    --timeoutline-color 00000000 --dateoutline-color 00000000 --greeteroutline-color 00000000
+    --verifoutline-color 00000000 --wrongoutline-color 00000000 --modifoutline-color 00000000
+  )
+}
+
+# ------------------------------------------------------------------ locking
+locked() {  # an i3lock or i3lock-color already runs for this user in this session (a zombie
+            # one does not count: an unreaped leftover must never stop the screen from locking)
+  spark_pgrep -x -r D,I,R,S,T,t,W 'i3lock|i3lock-color' >/dev/null 2>&1
+}
+
+close_grabbers() {  # close_grabbers → end our menus and prompts (they hold keyboard grabs); true if one ran
+  local found=1
+  spark_pkill rofi 2>/dev/null && found=0
+  spark_pkill i3-input 2>/dev/null && found=0
+  return "$found"
+}
+
+oom_kills() {  # oom_kills → processes of this session's cgroup the OOM killer has ended so far
+  local cg
+  cg=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null)
+  awk '$1 == "oom_kill" { print $2; exit }' "/sys/fs/cgroup${cg%/}/memory.events" 2>/dev/null
+}
+
+LOCKER=""
+run_locker() {  # run_locker CMD... → its exit status (128+N when signal N ended it)
+  local rc
+  # In the background, then wait: bash only runs traps between commands. 9>&- : the
+  # locker does not keep spark-lock's single-instance lock.
+  "$@" 9>&- &
+  LOCKER=$!
+  wait "$LOCKER"
+  rc=$?
+  LOCKER=""
+  return "$rc"
+}
+
+lock() {
+  local paused="" rc=0 color icolor="" t0
+  locked && exit 0
+  spark_single_instance lock            # a second Super+Shift+x while this one starts: no-op
+  rm -f "$SPARK_RUN"/lock-[0-9]*.rgb    # left by a spark-lock that was killed (-9)
+  icolor=$(spark_vendor_bin i3lock-color) || icolor=""
+  [ -e /etc/pam.d/i3lock ] || icolor=""  # its PAM service: without it no password would work
+  if [ -z "$icolor" ] && ! have i3lock; then
+    spark_notify -u critical "Cannot lock the screen" "i3lock is not installed (sudo apt install i3lock)."
+    exit 1
+  fi
+  spark_theme_load "$THEME" 2>/dev/null || spark_theme_load midnight 2>/dev/null || true
+  color="$(hex bg_dark)"
+  [ "$color" = 000000 ] && color=16161e
+
+  restore() {
+    [ "$paused" = false ] && timeout 2 dunstctl set-paused false >/dev/null 2>&1
+    [ -n "$IMG" ] && rm -f "$IMG"
+    return 0
+  }
+  # xss-lock kills the locker (SIGTERM) when unlocking is forced, e.g. `loginctl unlock-session`.
+  # Set before dunst is paused, so no exit path leaves notifications paused.
+  trap '[ -n "$LOCKER" ] && kill "$LOCKER" 2>/dev/null; restore; exit 0' TERM INT
+  trap '' HUP                                       # a closing terminal must not unlock
+
+  # An open rofi menu or i3-input prompt (Super+m) holds the keyboard grab the locker
+  # needs (and is no part of the picture).
+  if close_grabbers; then sleep 0.1; fi
+  # timeout: a wedged notification daemon must never delay the lock (dbus-send waits 25 s)
+  if have dunstctl; then paused=$(timeout 2 dunstctl is-paused 2>/dev/null); fi
+  [ "$paused" = false ] && timeout 2 dunstctl set-paused true >/dev/null 2>&1
+
+  if geometry; then
+    if [ -n "$icolor" ]; then color_args; ECLIPSE=1; fi
+    background "${LOCK_STYLE:-wallpaper}"
+  fi
+  local oom0 deadline tries=0
+  if [ -n "$icolor" ]; then
+    [ "${#COLOR_ARGS[@]}" -gt 0 ] || color_args   # no screen size: default sizes, plain colour
+    t0=$(date +%s%N)
+    oom0=$(oom_kills)
+    run_locker "$icolor" "${COLOR_ARGS[@]}" "${IMG_ARGS[@]}"
+    rc=$?
+    case "$rc" in
+      0) restore; return 0 ;;                     # unlocked with the password
+      137)                                        # KILL: a rescue over SSH, or the OOM killer
+        if [ -n "$oom0" ] && [ "$(oom_kills)" != "$oom0" ]; then
+          spark_log "i3lock-color was killed by the OOM killer; locking again with i3lock"
+          spark_notify -u critical -i dialog-warning "Memory ran out" "The lock screen was killed; it locked again."
+        else
+          spark_log "i3lock-color ended by signal 9 (unlocked from outside)"
+          restore; return 0
+        fi ;;
+      129|130|143)                                # HUP, INT, TERM: ended from outside
+        spark_log "i3lock-color ended by signal $((rc - 128)) (unlocked from outside)"
+        restore; return 0 ;;
+      *)
+        # Its own error (bad option, no keyboard grab, missing library) or a crash: lock
+        # again at once with the plain locker over the same picture.
+        spark_log "i3lock-color failed (status $rc after $((($(date +%s%N) - t0) / 1000000)) ms); locking with i3lock" ;;
+    esac
+  fi
+  if ! have i3lock; then
+    restore
+    spark_notify -u critical -i dialog-error "Screen not locked" "i3lock-color failed and i3lock is not installed."
+    exit 1
+  fi
+  # The plain locker, again and again while it cannot get the keyboard (a menu or a prompt
+  # holds a grab): xss-lock starts a locker once per idle period, so giving up at once
+  # would leave the screen unlocked while you are away. Up to 2 minutes, notifications
+  # still paused; one Escape first, which closes a menu holding the grab.
+  deadline=$((SECONDS + 120))
+  while :; do
+    t0=$(date +%s%N)
+    oom0=$(oom_kills)
+    run_locker i3lock -n -e -f -c "$color" "${IMG_ARGS[@]}"
+    rc=$?
+    if [ "$rc" = 137 ] && [ -n "$oom0" ] && [ "$(oom_kills)" != "$oom0" ]; then
+      spark_log "i3lock was killed by the OOM killer; locking again"
+      spark_notify -u critical -i dialog-warning "Memory ran out" "The lock screen was killed; it locked again."
+      continue
+    fi
+    if [ "$rc" -gt 128 ]; then
+      spark_log "i3lock ended by signal $((rc - 128)) (unlocked from outside)"
+      break
+    fi
+    [ "$rc" = 0 ] && break
+    # i3lock's own failure, typically a keyboard or pointer grab it could not get.
+    tries=$((tries + 1))
+    if [ $((($(date +%s%N) - t0) / 1000000)) -lt 10000 ] && [ "$SECONDS" -lt "$deadline" ]; then
+      [ "$tries" = 1 ] && spark_log "i3lock exited with status $rc (a grab held?); retrying for 2 minutes"
+      if [ "$tries" = 1 ] && have xdotool; then xdotool key Escape 2>/dev/null; fi
+      close_grabbers
+      sleep 2
+      continue
+    fi
+    restore
+    spark_log "i3lock exited with status $rc; gave up after $tries attempt(s)"
+    spark_notify -u critical -i dialog-error "Screen not locked" "i3lock failed (status $rc); another program may be holding the keyboard."
+    exit 1
+  done
+  restore
+}
+
+case "${1:-}" in
+  "") lock ;;
+  --notify) pending ;;
+  -h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

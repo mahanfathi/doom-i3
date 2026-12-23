@@ -1,0 +1,73 @@
+/* config.rasi: rofi 1.7.5 settings for spark-desktop (~/.config/rofi links here).
+ *
+ * Every option name below comes from `rofi -dump-config` for 1.7.5. Look and feel live
+ * in spark.rasi (the shared family) and launcher.rasi (drun, run, window, loaded at the
+ * end of this file); the other menus (palette, power, clipboard, cheatsheet, marks)
+ * pass their own .rasi with -theme.
+ *
+ * Vim keys work everywhere rofi runs: Ctrl+j/k (or n/p) move, Ctrl+d/u page,
+ * Ctrl+l/h switch mode or page, Ctrl+w deletes a word, Esc / Ctrl+[ / Ctrl+g close.
+ * rofi refuses to start its menu (it shows an error dialog instead) when one key is bound
+ * twice, so each default that the vim keys take over is rebound below without it.
+ */
+
+configuration {
+    modes:               "drun,run,window";
+    show-icons:          true;
+    icon-theme:          "Papirus-Dark";
+    terminal:            "alacritty";
+    drun-display-format: "{name}";
+    /* title first, then the class and workspace in the secondary tone (72 % keeps them
+     * above 4.5:1); rofi pads each field to its longest value, so they line up */
+    window-format:       "{t}<span alpha='72%'>  ·  {c}  ·  {w}</span>";
+    display-drun:        "apps";
+    display-run:         "run";
+    display-window:      "windows";
+
+    /* type a few letters of anything; the best match floats to the top */
+    matching:            "fuzzy";
+    sort:                true;
+    sorting-method:      "fzf";
+    case-sensitive:      false;
+    scroll-method:       1;       /* scroll line by line instead of flipping pages */
+    cycle:               true;
+    disable-history:     false;   /* drun/run remember what you launch most */
+    click-to-exit:       true;
+    steal-focus:         false;
+
+    drun {
+        fallback-icon: "application-x-executable";
+    }
+    run {
+        fallback-icon: "utilities-terminal";   /* every row is a command */
+    }
+    window {
+        fallback-icon: "preferences-system-windows";
+    }
+
+    /* ---- vim-flavoured navigation ------------------------------------------------- */
+    kb-row-down:             "Down,Control+j,Control+n";
+    kb-row-up:               "Up,Control+k,Control+p";
+    kb-page-next:            "Page_Down,Control+d";
+    kb-page-prev:            "Page_Up,Control+u";
+    kb-mode-next:            "Shift+Right,Control+Tab,Control+l";
+    kb-mode-previous:        "Shift+Left,Control+ISO_Left_Tab,Control+h";
+    kb-remove-word-back:     "Control+w,Control+BackSpace";
+    kb-cancel:               "Escape,Control+g,Control+bracketleft";
+
+    /* ---- defaults minus the keys taken above (a duplicate stops rofi) --------------- */
+    kb-accept-entry:         "Control+m,Return,KP_Enter";     /* was also Control+j */
+    kb-remove-to-eol:        "";                              /* was Control+k */
+    kb-remove-to-sol:        "";                              /* was Control+u */
+    kb-remove-char-forward:  "Delete";                        /* was also Control+d */
+    kb-remove-char-back:     "BackSpace,Shift+BackSpace";     /* was also Control+h */
+    kb-mode-complete:        "";                              /* was Control+l */
+    kb-clear-line:           "";                              /* was Control+w */
+}
+
+/* The launcher look (drun, run, window; it imports spark.rasi). Resolved next to this
+ * file, so it works through the ~/.config/rofi link and when the repo copy is used
+ * directly (rofi -config ...). A "~/.config/rofi/..." path would fall back to rofi's
+ * default theme whenever that link is missing. Menus with their own look pass -theme,
+ * which replaces this one entirely. */
+@theme "launcher.rasi"

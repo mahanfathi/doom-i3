@@ -1,0 +1,54 @@
+# Alacritty 0.13 keys: the "terminal" page of the Super+/ cheatsheet (bin/spark-keys).
+# The defaults come from alacritty-bindings(5) for 0.13.2; the hint keys and
+# Ctrl+Shift+Enter come from config/alacritty/alacritty.toml.
+#
+# Format: category<TAB>keys<TAB>description[<TAB>extra search words]
+# Lines starting with # are comments. Keys are shown exactly as written here.
+
+Copy & paste	Ctrl+Shift+C	Copy the selection	clipboard yank
+Copy & paste	Ctrl+Shift+V	Paste the clipboard
+Copy & paste	Shift+Insert / Middle-click	Paste the last mouse selection	primary selection
+Copy & paste	Double / triple click	Select a word / a whole line	mouse
+Copy & paste	Right-click	Extend the selection to the pointer	mouse expand
+
+Scrollback	Shift+PgUp / Shift+PgDn	Scroll a page up / down	history page
+Scrollback	Shift+Home / Shift+End	Jump to the top / bottom of the scrollback	history
+Scrollback	Ctrl+L	Clear the screen	clear
+
+Search	Ctrl+Shift+F / Ctrl+Shift+B	Search down / up through the scrollback	find
+Search	Enter	Next match (in vi mode: put the cursor on it)
+Search	Esc / Ctrl+C	Stop searching	cancel
+Search	Ctrl+U / Ctrl+W	Clear the query / delete its last word
+Search	↑ / ↓	Earlier / later searches	history ctrl+p ctrl+n
+
+Hints	Ctrl+Shift+O	Label every link on screen, open the one you pick	url hint browser
+Hints	Ctrl+Shift+Y	Label paths, git SHAs and IPs, copy the one you pick	hint yank clipboard
+Hints	Click a link	Open it in the browser	url mouse
+
+Vi mode	Ctrl+Shift+Space	Enter / leave vi mode (a cursor in the scrollback)	vim normal
+Vi mode	i / Ctrl+C	Leave vi mode	exit insert
+Vi mode	h / j / k / l	Move the cursor	arrows
+Vi mode	w / b / e	Next word / previous word / end of word	semantic
+Vi mode	W / B / E	The same for space-separated WORDs
+Vi mode	0 / ^ / $	Line start / first character / line end	home end
+Vi mode	H / M / L	Top / middle / bottom of the screen
+Vi mode	g / G	Top / bottom of the scrollback
+Vi mode	Ctrl+U / Ctrl+D	Half a page up / down	scroll
+Vi mode	Ctrl+B / Ctrl+F	A full page up / down	scroll
+Vi mode	Ctrl+Y / Ctrl+E	Scroll one line up / down
+Vi mode	z	Centre the view on the cursor
+Vi mode	%	Jump to the matching bracket
+Vi mode	f / F / t / T	Jump to (or just before) a character on the line	inline search
+Vi mode	; / ,	Repeat that jump forward / backward
+Vi mode	v / V / Ctrl+V	Select characters / lines / a block	visual selection
+Vi mode	Alt+V	Select a whole word	visual semantic selection
+Vi mode	y	Copy (yank) the selection	clipboard
+Vi mode	Esc	Clear the selection
+Vi mode	/	Search down	find
+Vi mode	?	Search up	find
+Vi mode	n / N	Next / previous match
+Vi mode	Enter	Open the link under the cursor	url hint
+
+Window & font	Ctrl+Shift+Enter	New terminal in the same directory	spawn cwd window
+Window & font	Ctrl+= / Ctrl+-	Bigger / smaller text	font size zoom plus minus
+Window & font	Ctrl+0	Reset the text size	font size zoom

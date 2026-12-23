@@ -1,0 +1,688 @@
+#!/usr/bin/python3
+"""spark-palette: the command palette (Super+; or Super+:), like vim's `:`.
+
+usage:
+  spark-palette             open the palette (rofi script mode, palette.rasi)
+  spark-palette --list      print every row as "title<TAB>hint<TAB>command" (no X needed)
+  spark-palette --i3 CMD    run an i3 command; notify i3's error if it fails
+  spark-palette --lock-style blur|wallpaper|pixel
+                            save LOCK_STYLE (the lock screen's background) in spark.conf
+  spark-palette --from-image [PICTURE]
+                            make a theme from a picture's colours and switch to it
+                            (spark-theme from-image --apply); without PICTURE, choose one
+                            in rofi (recent pictures, or type a path)
+  spark-palette -h|--help   this text
+
+In the palette, type to filter (every word, in any order) and press Enter to run the
+selected row. Text that matches no row runs as typed; Ctrl+Enter always runs it as typed:
+  !CMD   runs CMD with your $SHELL in a floating terminal that stays open (vim's :!)
+  CMD    goes to i3: `workspace number 3`, `layout tabbed`, `gaps inner all set 0`, ...
+         (a bare `workspace 3` means workspace number 3, whatever icons its name has)
+The commands you used last are listed first. Super+; again (or Esc) closes it.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import subprocess
+import sys
+from typing import NamedTuple
+
+SPARK = os.environ.get("SPARK_HOME") or os.path.expanduser("~/spark-desktop")
+sys.path.insert(0, os.path.join(SPARK, "lib"))
+import sparklib  # noqa: E402
+
+SELF = os.path.abspath(__file__)
+BIN = sparklib.SPARK / "bin"
+HISTORY = sparklib.STATE / "palette-history"   # row ids, most recent first
+HISTORY_SIZE = 6
+SEP = "\x1f"                                   # rofi separates row options with US (0x1f)
+ROFI_ENV = ("ROFI_RETV", "ROFI_INFO", "ROFI_DATA")
+
+
+class Row(NamedTuple):
+    id: str              # stable id, passed back by rofi as ROFI_INFO and kept in the history
+    title: str           # "Category: what it does"
+    icon: str            # freedesktop icon name (Papirus-Dark, then hicolor)
+    hint: str            # its keybinding, in the cheatsheet's notation ("" if none)
+    argv: tuple          # command to run once rofi has closed
+    state: str = ""      # current state of a toggle ("on", "off", ...)
+    meta: str = ""       # extra search words (matched, never shown)
+
+
+def tool(name: str, *args: str) -> tuple:
+    return (str(BIN / name), *args)
+
+
+def launcher(*args: str) -> tuple:
+    return tool("spark-launch", *args)
+
+
+def i3(command: str) -> tuple:
+    return (SELF, "--i3", command)
+
+
+def _read(path) -> str | None:
+    try:
+        with open(path) as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def _running(name: str) -> bool:
+    """True if a process called NAME runs for this user in this session (scanning /proc
+    beats spawning pgrep; a container's of the same uid does not count)."""
+    return sparklib.running(name)
+
+
+def _on_off(flag: bool) -> str:
+    return "on" if flag else "off"
+
+
+def toggle_states(conf: dict[str, str]) -> dict[str, str]:
+    """Cheap reads only (files and /proc): the palette must open instantly."""
+    caps = conf.get("CAPS", "esc-ctrl")
+    try:
+        centre = float(conf.get("CENTER_SINGLE") or 0) > 0 and _read(sparklib.STATE / "center") != "off"
+    except ValueError:
+        centre = False
+    zen = _read(sparklib.RUN / "zen")   # spark-zen writes "on" there and removes it when off
+    return {
+        "compositor": _on_off(_running("picom")),
+        # spark-compositor and spark-wsnames read these the same way
+        "animations": _on_off(conf.get("ANIMATIONS", "on") != "off"),
+        "wsicons": _on_off(conf.get("WS_ICONS", "on") == "on"),
+        "caps": {"esc-ctrl": "on", "off": "off"}.get(caps, caps),
+        "center": _on_off(centre),
+        "zen": _on_off(zen is not None and zen not in ("off", "0", "false")),
+    }
+
+
+def swatch(name: str) -> str | None:
+    """The theme picker's preview card for NAME (spark-theme draws them), if it exists."""
+    cache = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    card = os.path.join(cache, "spark-desktop", "swatches", f"{name}.png")
+    return card if os.path.isfile(card) else None
+
+
+def theme_rows(conf: dict[str, str]) -> list[Row]:
+    rows = []
+    current = conf.get("THEME", "")
+    for name in sparklib.theme_names():
+        try:
+            label = sparklib.load_theme(name).get("name", name)
+        except OSError:
+            label = name
+        mark = " \u2713" if name == current else ""
+        rows.append(Row(f"theme:{name}", f"Theme: {label}{mark}", swatch(name) or "preferences-desktop-theme",
+                        "", tool("spark-theme", "apply", name), meta="colour color scheme look"))
+    rows.append(Row("theme:pick", "Theme: Browse all (preview cards)\u2026", "preferences-desktop-theme", "",
+                    tool("spark-theme", "pick"), meta="colour color scheme look picker preview"))
+    rows.append(Row("theme:from-image", "Theme: From a picture\u2026", "image-x-generic", "",
+                    (SELF, "--from-image"), meta="colour color scheme photo image wallpaper generate"))
+    wall = conf.get("WALLPAPER", "auto")
+    if wall not in ("", "auto") and os.path.isfile(os.path.expanduser(wall)):
+        rows.append(Row("theme:from-wallpaper", "Theme: Match the wallpaper picture", "image-x-generic", "",
+                        (SELF, "--from-image", os.path.expanduser(wall)),
+                        meta="colour color scheme photo image background"))
+    return rows
+
+
+LOCK_STYLES = {"wallpaper": "Wallpaper", "blur": "Blurred desktop", "pixel": "Pixelated"}
+
+
+def lock_rows(conf: dict[str, str]) -> list[Row]:
+    current = conf.get("LOCK_STYLE", "wallpaper")
+    if current not in LOCK_STYLES:
+        current = "wallpaper"   # spark-lock treats unknown values as wallpaper
+    rows = []
+    for style, label in LOCK_STYLES.items():
+        mark = " \u2713" if style == current else ""
+        rows.append(Row(f"lock-style:{style}", f"Lock screen: {label}{mark}", "system-lock-screen", "",
+                        (SELF, "--lock-style", style), meta="lock screen background style i3lock"))
+    return rows
+
+
+def all_rows() -> list[Row]:
+    conf = sparklib.load_conf()
+    st = toggle_states(conf)
+    gaps = f"gaps inner all set {conf.get('GAPS_INNER') or 10}; gaps outer all set {conf.get('GAPS_OUTER') or 6}"
+    return [
+        Row("help.keys", "Help: Keybinding cheatsheet", "preferences-desktop-keyboard-shortcuts", "Super+/",
+            tool("spark-keys"), meta="shortcuts keys bindings"),
+        # -- toggles --------------------------------------------------------------------
+        Row("toggle.compositor", "Toggle: Compositor", "picom", "",
+            tool("spark-compositor", "toggle"), st["compositor"], "picom shadows blur transparency rounded corners"),
+        Row("toggle.animations", "Toggle: Animations", "preferences-desktop-effects", "",
+            tool("spark-compositor", "animations", "toggle"), st["animations"],
+            "motion picom open close slide fly zoom effects"),
+        Row("toggle.caps", "Toggle: Caps Lock as Esc/Ctrl", "preferences-desktop-keyboard", "",
+            tool("spark-input", "caps-toggle"), st["caps"], "capslock escape control keyboard"),
+        Row("toggle.center", "Toggle: Centre a lone window", "workspace-switcher-top-left", "Super+\\",
+            tool("spark-autotile", "--toggle-center"), st["center"], "ultrawide center gaps"),
+        Row("toggle.dnd", "Toggle: Do not disturb", "preferences-desktop-notification-bell", "Super+Alt+N",
+            tool("spark-dnd", "toggle"), meta="dnd notifications quiet mute"),
+        Row("toggle.bar", "Toggle: Bar", "preferences-system-windows", "Super+B",
+            ("polybar-msg", "cmd", "toggle"), meta="polybar panel hide show"),
+        Row("toggle.wsicons", "Toggle: Workspace icons", "view-grid", "",
+            tool("spark-wsnames", "--toggle"), st["wsicons"], "workspace app icons bar names ws_icons"),
+        Row("toggle.zen", "Toggle: Zen mode", "preferences-desktop-screensaver", "Super+Z",
+            tool("spark-zen"), st["zen"], "focus distraction free gaps bar"),
+        Row("toggle.ime", "Toggle: Input method (EN \u2194 your second input source)", "mozc", "Super+Space",
+            tool("spark-ime", "toggle"), meta="ibus japanese mozc persian keyboard layout language"),
+        Row("layout.gaps", "Layout: Reset gaps", "preferences-desktop", "", i3(gaps), meta="gaps spacing"),
+        # -- looks ----------------------------------------------------------------------
+        *theme_rows(conf),
+        Row("theme.wallpaper-pick", "Wallpaper: Pick a style (previews)\u2026", "preferences-desktop-wallpaper",
+            "Super+Shift+W", tool("spark-wallpaper", "pick"),
+            meta="background theme style aurora dunes waves nebula contours"),
+        Row("theme.wallpaper-next", "Wallpaper: Next style", "preferences-desktop-wallpaper", "",
+            tool("spark-wallpaper", "style", "next"), meta="background theme style cycle"),
+        Row("theme.wallpaper-theme", "Wallpaper: The theme's own style", "preferences-desktop-wallpaper", "",
+            tool("spark-wallpaper", "style", "theme"), meta="background theme style default reset"),
+        Row("theme.wallpaper", "Wallpaper: New layout (re-roll)", "preferences-desktop-wallpaper", "",
+            tool("spark-wallpaper", "new"), meta="background theme random seed"),
+        # -- status ---------------------------------------------------------------------
+        Row("status.vpn", "Status: VPN (GlobalProtect)", "network-vpn", "Super+O \u25b8 Shift+V",
+            launcher("vpn-status"), meta="globalprotect nvidia network"),
+        Row("status.tailscale", "Status: Tailscale", "network-workgroup", "",
+            launcher("tailscale-status"), meta="vpn tailnet network"),
+        # -- open -----------------------------------------------------------------------
+        Row("open.terminal", "Open: Terminal", "Alacritty", "Super+Enter", launcher("terminal"),
+            meta="shell alacritty"),
+        Row("open.dropdown", "Open: Dropdown terminal", "utilities-terminal", "Super+`",
+            tool("spark-dropdown"), meta="quake scratchpad"),
+        Row("open.browser", "Open: Web browser", "applications-internet", "Super+O \u25b8 B",
+            launcher("browser"), meta="chrome web internet"),
+        Row("open.files", "Open: Files (ranger)", "system-file-manager", "Super+O \u25b8 F", launcher("files")),
+        Row("open.files-gui", "Open: Files (Nautilus)", "org.gnome.Nautilus", "Super+O \u25b8 Shift+F",
+            launcher("files-gui")),
+        Row("open.editor", "Open: Editor (vim)", "vim", "Super+O \u25b8 E", launcher("editor")),
+        Row("open.monitor", "Open: System monitor (btop)", "btop", "Super+O \u25b8 M",
+            launcher("monitor"), meta="cpu memory processes top"),
+        Row("open.gpu", "Open: GPU monitor (nvtop)", "nvtop", "Super+O \u25b8 G", launcher("gpu"),
+            meta="nvidia-smi"),
+        Row("open.visualizer", "Open: Audio visualizer (cava)", "multimedia-audio-player", "Super+O \u25b8 V",
+            launcher("visualizer"), meta="cava music spectrum audio bars"),
+        Row("open.fetch", "Open: System info (spark-fetch)", "hwinfo", "Super+O \u25b8 I",
+            launcher("fetch"), meta="neofetch fastfetch about specs hardware"),
+        Row("open.showcase", "Open: Showcase layout (screenshots)", "accessories-screenshot", "",
+            launcher("showcase"), meta="rice unixporn screenshot demo fetch btop cava"),
+        Row("open.claude", "Open: Claude", "claude-desktop", "Super+O \u25b8 C", launcher("claude"),
+            meta="anthropic ai"),
+        Row("open.dashboard", "Open: DGX Dashboard", "nvidia", "Super+O \u25b8 D",
+            launcher("dashboard"), meta="spark jupyter updates"),
+        Row("open.settings", "Open: Settings", "preferences-system", "Super+O \u25b8 S",
+            launcher("settings"), meta="gnome control center"),
+        Row("open.audio", "Open: Audio mixer", "multimedia-volume-control", "Super+O \u25b8 A",
+            launcher("audio"), meta="sound volume pavucontrol"),
+        Row("open.network", "Open: Network (nmtui)", "preferences-system-network", "Super+O \u25b8 N",
+            launcher("network"), meta="wifi"),
+        Row("open.display", "Open: Display layout (arandr)", "preferences-desktop-remote-desktop", "",
+            launcher("display"), meta="monitors screens xrandr"),
+        Row("display.detect", "Display: Re-detect monitors", "preferences-desktop-remote-desktop", "Super+Shift+P",
+            tool("spark-display", "auto"), meta="monitors screens hotplug xrandr"),
+        Row("menu.apps", "Open: App launcher", "applications-all", "Super+D", ("rofi", "-show", "drun")),
+        Row("menu.run", "Open: Run a command", "system-run", "Super+Shift+D", ("rofi", "-show", "run")),
+        Row("menu.windows", "Open: Window switcher", "xfwm4", "Super+W",
+            ("rofi", "-show", "window")),
+        # -- capture & clipboard --------------------------------------------------------
+        Row("shot.full", "Screenshot: Screen", "accessories-screenshot", "PrtSc", tool("spark-shot", "full")),
+        Row("shot.region", "Screenshot: Region", "accessories-screenshot", "Shift+PrtSc",
+            tool("spark-shot", "region")),
+        Row("shot.window", "Screenshot: Window", "accessories-screenshot", "Super+PrtSc",
+            tool("spark-shot", "window")),
+        Row("shot.yank-region", "Screenshot: Region to clipboard", "accessories-screenshot", "Super+Y",
+            tool("spark-shot", "region", "--clip"), meta="yank copy"),
+        Row("shot.yank-window", "Screenshot: Window to clipboard", "accessories-screenshot", "Super+Shift+Y",
+            tool("spark-shot", "window", "--clip"), meta="yank copy"),
+        Row("clip.menu", "Clipboard: History", "copyq", "Super+C", tool("spark-clip"),
+            meta="registers paste copyq"),
+        Row("clip.clear", "Clipboard: Clear history", "user-trash", "", tool("spark-clip", "clear"),
+            meta="registers copyq empty"),
+        # -- windows & notifications ----------------------------------------------------
+        Row("mark.set", "Marks: Mark this window", "user-bookmarks", "Super+M", tool("spark-mark", "set")),
+        Row("mark.goto", "Marks: Jump to a mark", "user-bookmarks", "Super+'", tool("spark-mark", "goto")),
+        Row("notify.dismiss", "Notifications: Dismiss all", "preferences-system-notifications", "Super+Shift+N",
+            ("dunstctl", "close-all"), meta="dunst clear"),
+        Row("notify.pop", "Notifications: Show the last one again", "preferences-system-notifications",
+            "Super+Ctrl+N", ("dunstctl", "history-pop"), meta="dunst history"),
+        # -- i3 & session -----------------------------------------------------------------
+        Row("i3.reload", "i3: Reload config", "view-refresh", "Super+Shift+C", i3("reload")),
+        Row("i3.restart", "i3: Restart in place", "view-refresh", "Super+Shift+R", i3("restart"),
+            meta="keeps windows"),
+        Row("session.lock", "Session: Lock screen", "system-lock-screen", "Super+Shift+X",
+            tool("spark-power", "lock"), meta="i3lock"),
+        *lock_rows(conf),
+        Row("session.logout", "Session: Log out\u2026", "system-log-out", "Super+X \u25b8 E",
+            tool("spark-power", "logout"), meta="exit quit leave"),
+        Row("session.reboot", "Session: Reboot\u2026", "system-reboot", "Super+X \u25b8 Shift+R",
+            tool("spark-power", "reboot"), meta="restart"),
+        Row("session.poweroff", "Session: Power off\u2026", "system-shutdown", "Super+X \u25b8 Shift+S",
+            tool("spark-power", "poweroff"), meta="shutdown halt"),
+        # -- configuration ----------------------------------------------------------------
+        Row("edit.spark", "Edit: spark.conf (settings)", "preferences-system", "",
+            launcher("edit-config", "spark"), meta="config settings"),
+        Row("edit.i3", "Edit: i3 config", "accessories-text-editor", "", launcher("edit-config", "i3"),
+            meta="config"),
+        Row("edit.polybar", "Edit: polybar config", "accessories-text-editor", "",
+            launcher("edit-config", "polybar"), meta="config bar"),
+        Row("edit.picom", "Edit: picom config", "picom", "", launcher("edit-config", "picom"),
+            meta="config compositor"),
+        Row("edit.alacritty", "Edit: alacritty config", "Alacritty", "",
+            launcher("edit-config", "alacritty"), meta="config terminal"),
+        Row("edit.rofi", "Edit: rofi theme", "preferences-desktop-theme", "",
+            launcher("edit-config", "rofi"), meta="config menus launcher"),
+        Row("edit.dunst", "Edit: dunst template", "preferences-system-notifications", "",
+            launcher("edit-config", "dunst"), meta="config notifications"),
+        Row("edit.vim", "Edit: vim config", "accessories-text-editor", "",
+            launcher("edit-config", "vim"), meta="config vimrc colorscheme editor"),
+        Row("edit.tmux", "Edit: tmux config", "accessories-text-editor", "",
+            launcher("edit-config", "tmux"), meta="config tmux.conf multiplexer"),
+        Row("edit.keys", "Edit: cheatsheet pages", "preferences-desktop-keyboard-shortcuts", "",
+            launcher("edit-config", "keys"), meta="config keys"),
+        Row("edit.readme", "Edit: README", "accessories-text-editor", "", launcher("edit-config", "readme"),
+            meta="docs help"),
+    ]
+
+
+# ---- history: the rows you used last float to the top ----------------------------------
+
+def history() -> list[str]:
+    return [line for line in (_read(HISTORY) or "").splitlines() if line]
+
+
+def remember(row_id: str) -> None:
+    ids = [row_id] + [i for i in history() if i != row_id]
+    try:
+        sparklib.atomic_write(HISTORY, "\n".join(ids[:HISTORY_SIZE]) + "\n")
+    except OSError:
+        pass
+
+
+def ordered(rows: list[Row]) -> list[Row]:
+    by_id = {r.id: r for r in rows}
+    recent = [by_id[i] for i in history() if i in by_id]
+    seen = {r.id for r in recent}
+    return recent + [r for r in rows if r.id not in seen]
+
+
+# ---- glyph icons: one monochrome Nerd Font glyph per row, tinted from the theme ----------
+# Papirus' full-colour icons ignore the theme (a yellow star, an orange IME, a blue theme
+# icon in every theme). Rows show an nf-md glyph in accent2 instead (the bar's icon
+# colour), drawn once per colour into ~/.cache/spark-desktop/glyphs/ by sparklib.glyph_png.
+# Without PIL or the font, the Papirus names are used as before.
+GLYPH_BY_ID = {
+    "help.keys": "\U000f030c", "toggle.compositor": "\U000f00b5", "toggle.animations": "\U000f0674",
+    "toggle.caps": "\U000f0632", "toggle.center": "\U000f084c", "toggle.dnd": "\U000f009c",
+    "toggle.bar": "\U000f11d8", "toggle.wsicons": "\U000f003b", "toggle.zen": "\U000f117b",
+    "toggle.ime": "\U000f05ca", "layout.gaps": "\U000f11d9",
+    "status.vpn": "\U000f0582", "status.tailscale": "\U000f0317",
+    "open.terminal": "\U000f018d", "open.dropdown": "\U000f07b7", "open.browser": "\U000f059f",
+    "open.files": "\U000f0256", "open.files-gui": "\U000f0256", "open.editor": "\U000f0dc9",
+    "open.monitor": "\U000f012a", "open.gpu": "\U000f08ae", "open.visualizer": "\U000f075a",
+    "open.fetch": "\U000f02fd", "open.showcase": "\U000f0a07", "open.claude": "\U000f0674",
+    "open.dashboard": "\U000f056e", "open.settings": "\U000f08bb", "open.audio": "\U000f066a",
+    "open.network": "\U000f05a9", "open.display": "\U000f0379", "display.detect": "\U000f1104",
+    "menu.apps": "\U000f003b", "menu.run": "\U000f0f1b", "menu.windows": "\U000f05b2",
+    "clip.menu": "\U000f014c", "clip.clear": "\U000f09e7", "mark.set": "\U000f00c3",
+    "mark.goto": "\U000f00c3", "notify.dismiss": "\U000f009c", "notify.pop": "\U000f009c",
+    "i3.reload": "\U000f0450", "i3.restart": "\U000f0453", "session.lock": "\U000f0341",
+    "session.logout": "\U000f0343", "session.reboot": "\U000f0709", "session.poweroff": "\U000f0425",
+}
+GLYPH_BY_PREFIX = {"theme": "\U000f0e0c", "lock-style": "\U000f0341", "shot": "\U000f0d5d",
+                   "edit": "\U000f0cb6"}
+GLYPH_PX = 24   # = element-icon size in spark.rasi
+_ICON_COLOUR: list[str] = []
+
+
+def glyph_icon(row_id: str, colour: str) -> str | None:
+    """The row's glyph as a PNG in COLOUR (cached per colour), or None."""
+    glyph = GLYPH_BY_ID.get(row_id) or GLYPH_BY_PREFIX.get(row_id.split(".")[0].split(":")[0])
+    if not glyph or not re.fullmatch(r"#[0-9a-fA-F]{6}", colour or ""):
+        return None
+    out = sparklib.CACHE / "glyphs" / colour[1:].lower() / f"{ord(glyph):x}-{GLYPH_PX}.png"
+    if out.is_file() or sparklib.glyph_png(glyph, colour, GLYPH_PX, out):
+        return str(out)
+    return None
+
+
+# ---- rofi script mode --------------------------------------------------------------------
+
+STATE_W = 6    # "(off)" fits; wider states are rare and only cost a little ranking
+HINT_W = 18    # "Super+X ▸ Shift+S" fits
+# The toggle state and the key hint are secondary: the same colour as the title, in the
+# font's light weight. rofi 1.7.5 matches what you type against the raw row, markup
+# included, so this tag must hold no digit or i3 word: with alpha="72%" in every row,
+# "workspace 2" matched "Toggle: Workspace icons" (the 2 of 72 %) and ran it instead of
+# going to workspace 2.
+SOFT = '<span weight="light">'
+
+
+def render(row: Row) -> str:
+    """One rofi row: the title, a soft toggle state, a tab, the soft hint, the row options.
+
+    rofi's fzf sorting docks points for every character after the last match, so a row
+    with a long hint would sink below one without. Padding the state and hint to fixed
+    widths gives every row the same tail; the ranking then depends on the title alone.
+    The padding is trailing whitespace, so nothing shows.
+    """
+    state = f"({row.state})" if row.state else ""
+    text = (sparklib.pango(row.title)
+            + f' {SOFT}{sparklib.pango(state).ljust(STATE_W)}</span>'
+            + f'\t{SOFT}{sparklib.pango(row.hint).ljust(HINT_W)}</span>')
+    icon = row.icon
+    if not icon.startswith("/"):   # theme rows keep their preview card
+        icon = glyph_icon(row.id, _ICON_COLOUR[0] if _ICON_COLOUR else "") or icon
+    opts = ["icon", icon, "info", row.id]
+    if row.meta:
+        opts += ["meta", row.meta]
+    return text + "\0" + SEP.join(opts)
+
+
+def emit(lines: list[str]) -> None:
+    sys.stdout.buffer.write(("\n".join(lines) + "\n").encode("utf-8", "replace"))
+    sys.stdout.flush()
+
+
+def list_rows() -> None:
+    try:
+        _ICON_COLOUR.append(sparklib.load_theme().get("accent2", ""))
+    except OSError:
+        pass
+    # The message stays visible when nothing matches, which is exactly when Enter runs
+    # the typed text, so it explains that case.
+    message = ("<b>\u23ce</b> run  \u00b7  <b>!</b>cmd shell  \u00b7  other text \u2192 i3 command"
+               "  \u00b7  <b>ctrl+\u23ce</b> as typed")
+    header = ["\0prompt" + SEP + "palette", "\0markup-rows" + SEP + "true", "\0message" + SEP + message]
+    emit(header + [render(r) for r in ordered(all_rows())])
+
+
+def run_later(argv: tuple | list) -> None:
+    """Run argv once rofi has exited (via sparklib.defer). Until then rofi holds the
+    keyboard grab and its pid lock, so a menu opened from here could not start."""
+    for key in ROFI_ENV:   # or a script-mode tool we start would think rofi called it
+        os.environ.pop(key, None)
+    prog = argv[0]
+    if not (os.access(prog, os.X_OK) if os.sep in prog else sparklib.have(prog)):
+        sparklib.notify("Command palette", f"{os.path.basename(prog)} is not installed.", icon="dialog-error")
+        sparklib.log(f"palette: missing {prog}")
+        return
+    wait = ""
+    rofi = os.getppid()
+    if _read(f"/proc/{rofi}/comm") == "rofi":
+        wait = f"n=0; while kill -0 {rofi} 2>/dev/null && [ $n -lt 40 ]; do sleep 0.05; n=$((n+1)); done; "
+    sparklib.defer(wait + "exec " + shlex.join(argv))
+
+
+def run_custom(text: str) -> None:
+    text = text.strip()
+    if text.startswith("!"):
+        command = text[1:].strip()
+        if command:
+            shell = os.environ.get("SHELL") or "/bin/bash"
+            run_later(sparklib.term_cmd([shell, "-c", command], float_=True, hold=True,
+                                        title=f"!{command}"[:80], cwd=os.path.expanduser("~")))
+    elif text:
+        run_later(i3(text))
+
+
+def selected(info: str, text: str) -> None:
+    rows = all_rows()
+    row = next((r for r in rows if r.id == info), None)
+    if row is None:   # no info: match the visible title instead
+        title = text.split("\t", 1)[0].split(" <span", 1)[0]
+        row = next((r for r in rows if sparklib.pango(r.title) == title), None)
+    if row is not None:
+        remember(row.id)
+        run_later(row.argv)
+
+
+def script_mode(retv: str, arg: str) -> int:
+    if retv == "0":
+        list_rows()
+    elif retv == "1":
+        selected(os.environ.get("ROFI_INFO", ""), arg)
+    elif retv == "2":
+        run_custom(arg)
+    return 0   # printing no rows makes rofi close
+
+
+# ---- i3 commands -------------------------------------------------------------------------
+
+# `workspace 3` and `move [container|window] [to] workspace 3`, alone between separators
+# (optionally after [criteria]). i3 reads the 3 as an exact name, but with WS_ICONS on the
+# workspace is called "3 <icons>", so i3 would make a second, empty workspace "3".
+WS_BY_NAME = re.compile(r"^(\s*(?:\[[^\]]*\]\s*)?(?:move\s+(?:container\s+|window\s+)?(?:to\s+)?)?"
+                        r"workspace\s+(?:--no-auto-back-and-forth\s+)?)(\d+)(\s*)$")
+
+
+def numbered(command: str) -> str:
+    """command with every bare workspace number turned into `workspace number N`, which
+    finds the workspace by its number, as the Super+N keys do. Quoted text is left alone."""
+    if '"' in command or "'" in command:
+        return command
+    parts = re.split(r"([;,])", command)
+    return "".join(WS_BY_NAME.sub(r"\1number \2\3", p) for p in parts)
+
+
+def run_i3(command: str) -> int:
+    """Run an i3 command (vim's ex commands, i3 edition); notify i3's error on failure."""
+    if not sparklib.have("i3-msg"):
+        sparklib.notify("i3 command", "i3-msg is not installed.", icon="dialog-error")
+        return 1
+    command = numbered(command)
+    replies = sparklib.i3msg(command)
+    failed = [r for r in replies if isinstance(r, dict) and not r.get("success", False)]
+    if not failed:
+        if any(part.strip().startswith("gaps") for part in command.split(";")):
+            # spark-autotile owns the side gaps of a lone window on an ultrawide: let it
+            # re-centre now instead of at the next window event
+            sparklib.run(["i3-msg", "-t", "send_tick", "spark:center"])
+        return 0
+    err = failed[0]
+    msg = str(err.get("error") or "unknown error")
+    if err.get("parse_error") and err.get("errorposition"):
+        # i3 underlines the bad part with ^^^; its "expected tokens" list is long, so trim it
+        body = sparklib.pango(str(err.get("input", command))) + "\n" + sparklib.pango(str(err["errorposition"]))
+        if len(msg) > 110:
+            msg = msg[:110].rsplit(",", 1)[0] + ", \u2026"
+    else:
+        body = sparklib.pango(command)
+    body += "\n" + sparklib.pango(msg)
+    words = command.split()
+    if err.get("parse_error") and words and sparklib.have(words[0]):
+        esc = sparklib.pango(command)
+        body += f"\nTo start a program, type <b>!{esc}</b> or <b>exec {esc}</b>."
+    sparklib.notify("i3: command failed", body, icon="dialog-error")
+    sparklib.log(f"palette: i3 command failed: {command!r}: {msg}")
+    return 1
+
+
+# ---- helpers behind some rows -------------------------------------------------------------
+
+LOCK_STYLE_NOTES = {
+    "blur": "The desktop, blurred past reading, from the next lock on.",
+    "wallpaper": "The wallpaper, darkened and softly blurred, from the next lock on.",
+    "pixel": "The desktop, pixelated (the v1 look), from the next lock on.",
+}
+
+
+def set_lock_style(style: str) -> int:
+    """Save LOCK_STYLE; spark-lock reads it at every lock, so nothing needs a reload."""
+    if style not in LOCK_STYLES:
+        print(f"spark-palette: --lock-style takes one of: {' '.join(LOCK_STYLES)}", file=sys.stderr)
+        return 2
+    try:
+        sparklib.conf_set("LOCK_STYLE", style)
+    except OSError as exc:
+        sparklib.notify("Lock screen", f"Could not save LOCK_STYLE: {sparklib.pango(str(exc))}",
+                        icon="dialog-error")
+        return 1
+    sparklib.notify(f"Lock screen: {LOCK_STYLES[style]}", LOCK_STYLE_NOTES[style], urgency="low",
+                    icon="system-lock-screen", timeout_ms=3000)
+    return 0
+
+
+PICTURE_EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
+
+
+def recent_pictures(conf: dict[str, str], limit: int = 60) -> list[str]:
+    """Pictures for the from-image prompt, newest first: ~/Pictures (3 levels deep),
+    ~/Downloads and ~/Desktop, minus screenshots and our own wallpapers. The current
+    WALLPAPER picture comes first. Looks at a bounded number of entries, so it stays fast."""
+    home = os.path.expanduser("~")
+    skip = {os.path.realpath(os.path.expanduser(conf.get("SCREENSHOT_DIR") or "~/Pictures/Screenshots")),
+            os.path.realpath(sparklib.SPARK / "wallpapers")}
+    found: dict[str, float] = {}
+    budget = 5000
+    for root, depth in ((os.path.join(home, "Pictures"), 3), (os.path.join(home, "Downloads"), 0),
+                        (os.path.join(home, "Desktop"), 0)):
+        stack = [(root, 0)]
+        while stack and budget > 0:
+            folder, level = stack.pop()
+            if os.path.realpath(folder) in skip:
+                continue
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        budget -= 1
+                        if budget <= 0:
+                            break
+                        if entry.name.startswith("."):
+                            continue
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if level < depth:
+                                    stack.append((entry.path, level + 1))
+                            elif entry.name.lower().endswith(PICTURE_EXT) and entry.is_file():
+                                found[entry.path] = entry.stat().st_mtime
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    pictures = sorted(found, key=lambda p: found[p], reverse=True)[:limit]
+    wall = os.path.expanduser(conf.get("WALLPAPER", "auto"))
+    if wall not in ("", "auto") and os.path.isfile(wall):
+        pictures = [wall] + [p for p in pictures if p != wall]
+    return pictures
+
+
+def tilde(path: str) -> str:
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+
+
+def ask_picture(conf: dict[str, str]) -> str | None:
+    """rofi prompt: a recent picture, or a path typed by hand. None when cancelled."""
+    if not sparklib.have("rofi"):
+        sparklib.notify("Theme from a picture", "rofi is not installed. From a terminal: "
+                        "<b>spark-theme from-image FILE --apply</b>", icon="dialog-warning")
+        return None
+    rows = [tilde(p) for p in recent_pictures(conf)]
+    # One block per line: rofi 1.7.5 reads a quoted string up to the last '"' on its line,
+    # so two quoted values on one line would merge into one.
+    look = "\n".join(['window { width: 760px; }',
+                      'textbox-prompt-icon { content: "\U000f02e9"; }',      # nf-md image
+                      'entry { placeholder: "~/Pictures/\u2026 or any path"; }'])
+    # A dmenu has one page, so the page keys (Ctrl+h/l, Shift+arrows) would close it as if
+    # cancelled; unbound, Ctrl+h is a backspace again, as in a shell.
+    args = ["rofi", "-dmenu", "-i", "-p", "picture", "-format", "s",
+            "-kb-mode-next", "", "-kb-mode-previous", "",
+            "-kb-remove-char-back", "BackSpace,Shift+BackSpace,Control+h",
+            "-mesg", "<b>\u23ce</b> makes a theme from the picture's colours and switches to it",
+            "-theme-str", look]
+    theme = rofi_theme("menu")
+    if theme:
+        args[1:1] = ["-theme", theme]
+    res = subprocess.run(args, input="\n".join(rows) + ("\n" if rows else ""), text=True,
+                         capture_output=True, check=False)
+    choice = res.stdout.strip()
+    if res.returncode != 0 or not choice:
+        return None
+    return os.path.expanduser(choice)
+
+
+def from_image(path: str | None) -> int:
+    """Make a theme from a picture (spark-theme from-image --apply), reporting through dunst."""
+    conf = sparklib.load_conf()
+    if path is None:
+        path = ask_picture(conf)
+        if path is None:
+            return 0   # cancelled
+    if not os.path.isfile(path):
+        sparklib.notify("Theme from a picture", f"No such file: {sparklib.pango(tilde(path))}",
+                        icon="dialog-warning")
+        return 1
+    sparklib.notify("Theme from a picture", f"Reading the colours of {sparklib.pango(os.path.basename(path))}\u2026",
+                    urgency="low", icon="preferences-desktop-theme", timeout_ms=4000)
+    try:
+        res = subprocess.run([str(BIN / "spark-theme"), "from-image", path, "--apply"], text=True,
+                             capture_output=True, timeout=300, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        res = subprocess.CompletedProcess([], 1, "", str(exc))
+    if res.returncode != 0:
+        why = (res.stderr or res.stdout).strip().splitlines()
+        reason = why[-1].removeprefix("spark-theme: ") if why else f"exit status {res.returncode}"
+        sparklib.notify("Theme not made", sparklib.pango(reason), icon="dialog-warning")
+        sparklib.log(f"palette: from-image {path}: {reason}")
+        return 1
+    return 0   # spark-theme apply has announced the new theme
+
+
+# ---- entry points ------------------------------------------------------------------------
+
+def rofi_theme(name: str) -> str | None:
+    for path in (sparklib.rofi_theme(name), os.path.join(SPARK, "config", "rofi", f"{name}.rasi")):
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def open_palette() -> int:
+    if not sparklib.have("rofi"):
+        sparklib.notify("Command palette", "rofi is not installed (sudo apt install rofi).", icon="dialog-error")
+        return 1
+    # Plain words, in any order (rofi matches the raw row, markup included: fuzzy matching
+    # would let a typed i3 command hit some row and run it instead). Super+; again closes
+    # the palette, like the key that opened it, instead of typing a ";".
+    args = ["rofi", "-show", "palette", "-modes", f"palette:{shlex.quote(SELF)}",
+            "-matching", "normal", "-tokenize",
+            "-kb-cancel", "Escape,Control+g,Control+bracketleft,Super+semicolon,Super+colon"]
+    theme = rofi_theme("palette")
+    if theme:
+        args += ["-theme", theme]
+    os.execvp("rofi", args)
+    return 1   # not reached
+
+
+def main(argv: list[str]) -> int:
+    retv = os.environ.get("ROFI_RETV")
+    if retv is not None:   # rofi calling back in script mode
+        return script_mode(retv, argv[0] if argv else "")
+    if not argv:
+        return open_palette()
+    cmd = argv[0]
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if cmd == "--list":
+        for r in ordered(all_rows()):
+            state = f" ({r.state})" if r.state else ""
+            print(f"{r.title}{state}\t{r.hint}\t{shlex.join(r.argv)}")
+        return 0
+    if cmd == "--i3" and len(argv) > 1:
+        return run_i3(" ".join(argv[1:]))
+    if cmd == "--lock-style" and len(argv) == 2:
+        return set_lock_style(argv[1])
+    if cmd == "--from-image" and len(argv) <= 2:
+        return from_image(argv[1] if len(argv) == 2 else None)
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

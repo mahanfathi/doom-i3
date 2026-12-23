@@ -1,0 +1,1316 @@
+#!/usr/bin/python3
+"""spark-theme: one palette drives every app's colours.
+
+usage:
+  spark-theme                      pick a theme with rofi (a preview card per theme)
+  spark-theme list                 list theme ids (current one marked with *)
+  spark-theme current              print the current theme id
+  spark-theme render [NAME]        write the generated files only (no reloads, no X needed)
+  spark-theme apply NAME           set THEME in spark.conf, render, then reload i3, polybar,
+                                   dunst, xrdb, xsettingsd, picom, cava, the wallpaper and a
+                                   running tmux (running vims follow by themselves)
+  spark-theme check [--verbose]    validate every theme (colours, contrast, GTK and icon
+                                   themes) and render it into a temp dir
+  spark-theme from-image IMAGE [--name NAME] [--apply] [--force]
+                                   build a dark theme from a picture's colours into
+                                   themes/NAME.theme (needs numpy and PIL)
+  spark-theme swatch [--force] [NAME...]
+                                   render the picker's preview cards; prints their paths
+
+Theme files (themes/NAME.theme) hold key=value lines: colours as #rrggbb, the strings
+name, wallpaper_style, gtk_theme and icon_theme, and optionally wallpaper (an absolute
+path; themes made from a picture have it). Templates in templates/ use placeholders:
+  {{bg}}            -> #1a1b26
+  {{bg.hex}}        -> 1a1b26
+  {{bg.rgb}}        -> 26,27,38
+  {{bg.argb:e6}}    -> #e61a1b26   (polybar)
+  {{bg.rgba:e6}}    -> #1a1b26e6   (rofi, dunst)
+  {{gtk_theme}}     -> Yaru-purple-dark   (string keys render as they are)
+  {{theme}} / {{name}} -> theme id / display name
+An unknown key is an error; a missing template is skipped with a warning.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import importlib.util
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+from contextlib import contextmanager
+from pathlib import Path
+
+SPARK = os.environ.get("SPARK_HOME") or os.path.expanduser("~/spark-desktop")
+sys.path.insert(0, os.path.join(SPARK, "lib"))
+import sparklib  # noqa: E402
+
+# template (in templates/) -> generated file (relative to the repo root)
+REGISTRY: list[tuple[str, str]] = [
+    ("i3-theme.conf", "config/i3/theme.conf"),
+    ("polybar-colors.ini", "config/polybar/colors.ini"),
+    ("rofi-colors.rasi", "config/rofi/colors.rasi"),
+    ("alacritty-theme.toml", "config/alacritty/theme.toml"),
+    ("dunstrc", "config/dunst/dunstrc"),
+    ("zathura-theme", "config/zathura/theme"),
+    ("btop.theme", "config/btop/themes/spark.theme"),
+    ("xresources-colors", "config/xresources/colors"),
+    ("picom.conf", "config/picom/picom.conf"),
+    ("xsettingsd.conf", "config/xsettingsd/xsettingsd.conf"),
+    ("cava", "config/cava/config"),
+    ("vim-colors.vim", "config/vim/colors/spark.vim"),
+    ("tmux-theme.conf", "config/tmux/spark-theme.conf"),
+]
+
+BUILTIN = ("midnight", "spark", "catppuccin", "gruvbox")   # from-image never overwrites these
+COLOR_KEYS = (["bg", "bg_dark", "bg_alt", "bg_hl", "border", "fg", "fg_dim", "muted",
+               "accent", "accent2", "on_accent", "urgent", "warn", "ok", "info"]
+              + [f"color{i}" for i in range(16)]
+              + ["cursor", "cursor_text", "selection_bg", "selection_fg"])
+STRING_KEYS = ["name", "wallpaper_style", "gtk_theme", "icon_theme"]
+# The art direction's floor (DESIGN.md 17.1): body text 7:1, secondary text 4.5:1.
+CONTRAST_RULES = [("fg", "bg", 7.0), ("fg_dim", "bg", 4.5), ("accent", "bg", 3.0),
+                  ("on_accent", "accent", 4.5)]
+
+TOKEN = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)(?:\.(hex|rgb|argb|rgba)(?::([0-9A-Fa-f]{2}))?)?\s*\}\}")
+HEX = re.compile(r"#[0-9A-Fa-f]{6}")
+FROM_IMAGE_MARK = "# Made by `spark-theme from-image`"
+NO_FALLBACK = "SPARK_THEME_NO_FALLBACK"   # set when re-run under another python (no loops)
+SELF = os.path.abspath(__file__)
+
+
+def die(msg: str, code: int = 2) -> int:
+    print(f"spark-theme: {msg}", file=sys.stderr)
+    return code
+
+
+# --------------------------------------------------------------------- colour maths
+# sRGB <-> OKLab (Björn Ottosson's matrices) and WCAG 2 contrast, in plain Python so that
+# render/apply/check need nothing beyond the standard library.
+
+def hex_rgb(value: str) -> tuple[float, float, float]:
+    h = value.lstrip("#")
+    return (int(h[0:2], 16) / 255, int(h[2:4], 16) / 255, int(h[4:6], 16) / 255)
+
+
+def rgb_hex(rgb: tuple[float, float, float] | list[float]) -> str:
+    return "#" + "".join(f"{max(0, min(255, round(c * 255))):02x}" for c in rgb)
+
+
+def _lin(c: float) -> float:
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _gam(c: float) -> float:
+    return 12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055
+
+
+def rgb_oklab(rgb: tuple[float, float, float]) -> tuple[float, float, float]:
+    r, g, b = (_lin(c) for c in rgb)
+    lc = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+    mc = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+    sc = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+    lc, mc, sc = (math.copysign(abs(x) ** (1 / 3), x) for x in (lc, mc, sc))
+    return (0.2104542553 * lc + 0.7936177850 * mc - 0.0040720468 * sc,
+            1.9779984951 * lc - 2.4285922050 * mc + 0.4505937099 * sc,
+            0.0259040371 * lc + 0.7827717662 * mc - 0.8086757660 * sc)
+
+
+def _oklab_linear(L: float, a: float, b: float) -> tuple[float, float, float]:
+    lc = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3
+    mc = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3
+    sc = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3
+    return (4.0767416621 * lc - 3.3077115913 * mc + 0.2309699292 * sc,
+            -1.2684380046 * lc + 2.6097574011 * mc - 0.3413193965 * sc,
+            -0.0041960863 * lc - 0.7034186147 * mc + 1.7076147010 * sc)
+
+
+def oklch(value: str) -> tuple[float, float, float]:
+    """#rrggbb -> (L 0..1, chroma, hue in degrees)."""
+    L, a, b = rgb_oklab(hex_rgb(value))
+    return L, math.hypot(a, b), math.degrees(math.atan2(b, a)) % 360
+
+
+def lch_hex(L: float, C: float, H: float) -> str:
+    """OKLCH -> #rrggbb, keeping lightness and hue and giving up chroma to stay in sRGB."""
+    L = min(max(L, 0.0), 1.0)
+    C = max(C, 0.0)
+    ca, sa = math.cos(math.radians(H)), math.sin(math.radians(H))
+
+    def linear(c: float) -> tuple[float, float, float]:
+        return _oklab_linear(L, c * ca, c * sa)
+
+    def inside(rgb: tuple[float, float, float]) -> bool:
+        return all(-1e-4 <= v <= 1 + 1e-4 for v in rgb)
+
+    if not inside(linear(C)):
+        lo, hi = 0.0, C
+        for _ in range(22):
+            mid = (lo + hi) / 2
+            if inside(linear(mid)):
+                lo = mid
+            else:
+                hi = mid
+        C = lo
+    return rgb_hex([_gam(min(max(v, 0.0), 1.0)) for v in linear(C)])
+
+
+def mix(x: str, y: str, t: float) -> str:
+    """t of the way from x to y, in OKLab."""
+    a, b = rgb_oklab(hex_rgb(x)), rgb_oklab(hex_rgb(y))
+    L, A, B = (p + (q - p) * t for p, q in zip(a, b))
+    return lch_hex(L, math.hypot(A, B), math.degrees(math.atan2(B, A)))
+
+
+def luminance(value: str) -> float:
+    r, g, b = (_lin(c) for c in hex_rgb(value))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(x: str, y: str) -> float:
+    hi, lo = sorted((luminance(x), luminance(y)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def readable(L: float, C: float, H: float, against: str, ratio: float) -> str:
+    """lch_hex(L, C, H), lightened (or darkened, on a light surface) just enough to reach
+    ratio:1 against the colour `against`."""
+    col = lch_hex(L, C, H)
+    if contrast(col, against) >= ratio:
+        return col
+    up = luminance(against) < 0.18
+    lo, hi = (L, 1.0) if up else (0.0, L)
+    best = lch_hex(1.0 if up else 0.0, C, H)
+    for _ in range(24):
+        mid = (lo + hi) / 2
+        cand = lch_hex(mid, C, H)
+        if contrast(cand, against) >= ratio:
+            best = cand
+            hi, lo = (mid, lo) if up else (hi, mid)
+        else:
+            hi, lo = (hi, mid) if up else (mid, lo)
+    return best
+
+
+def hue_diff(a: float, b: float) -> float:
+    return abs((a - b + 180) % 360 - 180)
+
+
+# --------------------------------------------------------------------- GTK / icon themes
+
+# Accent of every Yaru variant (theme_selected_bg_color in its gtk.css). The GTK theme
+# is the -dark variant; the icon theme is the plain one, as GNOME sets them.
+YARU = {
+    "Yaru": "#e95420", "Yaru-bark": "#787859", "Yaru-blue": "#0073e5",
+    "Yaru-magenta": "#b34cb3", "Yaru-nvidia": "#76b900", "Yaru-olive": "#4b8501",
+    "Yaru-prussiangreen": "#308280", "Yaru-purple": "#7764d8", "Yaru-red": "#da3450",
+    "Yaru-sage": "#657b69", "Yaru-viridian": "#03875b",
+}
+
+
+def _yaru_gtk(variant: str) -> str:
+    return "Yaru-dark" if variant == "Yaru" else f"{variant}-dark"
+
+
+def theme_dirs(kind: str) -> list[Path]:
+    """Where GTK looks for `themes` or `icons`."""
+    home = Path.home()
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
+    data_dirs = [Path(d) for d in (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":") if d]
+    return [home / f".{kind}", data_home / kind] + [d / kind for d in data_dirs]
+
+
+def installed(kind: str, name: str) -> bool:
+    return bool(name) and "/" not in name and any((d / name).is_dir() for d in theme_dirs(kind))
+
+
+def yaru_for(accent: str) -> tuple[str, str]:
+    """(gtk_theme, icon_theme): the installed Yaru variant whose accent is nearest.
+
+    Distance is the hue difference plus a chroma term (so a vivid accent does not land on
+    the greyish bark/sage, and a greyish one does); hue counts less as chroma fades."""
+    if not HEX.fullmatch(accent or ""):
+        return "Yaru-nvidia-dark", "Yaru-nvidia"
+    _, c1, h1 = oklch(accent)
+    variants = [v for v in YARU if installed("themes", _yaru_gtk(v))] or list(YARU)
+
+    def distance(v: str) -> float:
+        _, c2, h2 = oklch(YARU[v])
+        return hue_diff(h1, h2) * min(1.0, c1 / 0.04) + 200 * abs(c1 - c2)
+
+    best = min(variants, key=distance)
+    return _yaru_gtk(best), best
+
+
+# --------------------------------------------------------------------- loading and rendering
+
+def theme_file(name: str) -> Path:
+    return Path(SPARK) / "themes" / f"{name}.theme"
+
+
+def load(name: str) -> dict[str, str]:
+    """The theme's keys, plus gtk_theme/icon_theme derived from the accent when the file
+    predates them (so older custom themes keep rendering)."""
+    theme = sparklib.load_theme(name)
+    theme.setdefault("name", name)
+    if not theme.get("gtk_theme") or not theme.get("icon_theme"):
+        gtk, icons = yaru_for(theme.get("accent", ""))
+        theme["gtk_theme"] = theme.get("gtk_theme") or gtk
+        theme["icon_theme"] = theme.get("icon_theme") or icons
+    return theme
+
+
+def render_text(text: str, theme: dict[str, str], where: str) -> str:
+    def sub(m: re.Match) -> str:
+        key, fmt, alpha = m.groups()
+        if key not in theme:
+            raise KeyError(f"{where}: unknown theme key '{key}'")
+        val = theme[key]
+        if fmt is None:
+            return val
+        if not HEX.fullmatch(val):
+            raise ValueError(f"{where}: '{key}' = {val!r} is not a #rrggbb colour")
+        h = val[1:].lower()
+        if fmt == "hex":
+            return h
+        if fmt == "rgb":
+            return ",".join(str(int(h[i:i + 2], 16)) for i in (0, 2, 4))
+        a = (alpha or "ff").lower()
+        return f"#{a}{h}" if fmt == "argb" else f"#{h}{a}"
+
+    return TOKEN.sub(sub, text)
+
+
+def missing_templates() -> list[str]:
+    return [tpl for tpl, _ in REGISTRY if not (Path(SPARK) / "templates" / tpl).exists()]
+
+
+def render(name: str, root: Path | None = None, warn: bool = True) -> list[str]:
+    """Render every registered template for theme NAME into root (default: the repo).
+    Everything is rendered before anything is written, so a bad template leaves the old
+    set of files intact instead of a mix of two themes. A theme with a missing or
+    malformed colour is refused first (ValueError): most colours are only ever used as
+    {{key}}, so a typo such as #f7768 would reach colors.rasi, and rofi would refuse its
+    theme in every menu."""
+    root = root or Path(SPARK)
+    errors, _ = validate(name)
+    if errors:
+        raise ValueError("; ".join(errors))
+    theme = load(name)
+    outputs = []
+    for tpl, target in REGISTRY:
+        src = Path(SPARK) / "templates" / tpl
+        if not src.exists():
+            if warn:
+                print(f"spark-theme: skipping missing template templates/{tpl}", file=sys.stderr)
+            continue
+        outputs.append((target, render_text(src.read_text(), theme, f"templates/{tpl}")))
+    for target, text in outputs:
+        sparklib.atomic_write(root / target, text)
+    return [target for target, _ in outputs]
+
+
+# --------------------------------------------------------------------- apply
+
+def _quiet(cmd: list[str]) -> bool:
+    try:
+        return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _detach(cmd: list[str]) -> None:
+    try:
+        subprocess.Popen(["setsid", "-f", *cmd], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def _running(proc: str) -> bool:
+    # this session's only (not a container's of the same uid); zombies do not count
+    return sparklib.running(proc)
+
+
+@contextmanager
+def _lock():
+    """One render/apply at a time (palette clicks can race each other)."""
+    fh = None
+    try:
+        fh = open(sparklib.RUN / "spark-theme.lock", "w")
+        fcntl.flock(fh, fcntl.LOCK_EX)
+    except OSError:
+        pass
+    try:
+        yield
+    finally:
+        if fh:
+            fh.close()
+
+
+def _watcher_reapplies() -> bool:
+    """True while spark-autostart's reload watcher runs (it holds reload-watch.lock): after
+    `i3-msg reload` it re-applies the bar, the wallpaper, xrdb and xsettingsd itself."""
+    try:
+        with open(sparklib.RUN / "reload-watch.lock", "a") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            fcntl.flock(fh, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    return False
+
+
+def _dunstctl(*args: str) -> str:
+    try:
+        return subprocess.run(["dunstctl", *args], capture_output=True, text=True,
+                              timeout=3).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _bus_has_owner(name: str) -> bool:
+    """Is NAME owned on the session bus? (asking dunstctl instead would D-Bus-activate one)"""
+    try:
+        res = subprocess.run(["dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.DBus",
+                              "/org/freedesktop/DBus", "org.freedesktop.DBus.NameHasOwner",
+                              f"string:{name}"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return "boolean true" in res.stdout
+
+
+def restart_dunst() -> None:
+    """New colours for dunst. dunst 1.9.2 has no `dunstctl reload` and SIGHUP ends it, so it
+    restarts, with do-not-disturb as it was. A restart drops the notification history; and
+    while do-not-disturb holds back notifications, dunst keeps its old colours instead of
+    losing them (the next theme switch or login restyles it)."""
+    paused = _dunstctl("is-paused") == "true"
+    if paused and _dunstctl("count", "waiting") not in ("", "0"):
+        sparklib.log("theme: dunst keeps its colours for now (do-not-disturb holds notifications)")
+        return
+    sparklib.pkill("dunst")
+    end = time.monotonic() + 1.5
+    while sparklib.running("dunst") and time.monotonic() < end:
+        time.sleep(0.05)
+    if sparklib.running("dunst"):
+        sparklib.pkill("dunst", 9)
+        time.sleep(0.1)
+    cfg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "dunst" / "dunstrc"
+    if not cfg.is_file():
+        cfg = Path(SPARK) / "config" / "dunst" / "dunstrc"
+    _detach(["dunst", "-config", str(cfg)])
+    end = time.monotonic() + 3
+    while not _bus_has_owner("org.freedesktop.Notifications") and time.monotonic() < end:
+        time.sleep(0.1)
+    if paused:
+        _dunstctl("set-paused", "true")
+        _quiet(["polybar-msg", "action", "#dnd.hook.0"])   # the bar's bell
+
+
+def tmux_opted_in() -> bool:
+    """Whether the user's tmux config still sources the rendered theme: install.sh adds
+    that one line to ~/.tmux.conf, and deleting (or commenting out) the line opts out."""
+    home = Path.home()
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    for conf in (home / ".tmux.conf", xdg / "tmux" / "tmux.conf"):
+        try:
+            lines = conf.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        if any(line.lstrip().startswith("source") and "config/tmux/spark-theme.conf" in line
+               for line in lines):
+            return True
+    return False
+
+
+def reload_tmux() -> None:
+    """Re-source the tmux theme in a running tmux server; -N never starts one. Needs no X,
+    so it also works when the theme is applied over SSH."""
+    theme = Path(SPARK) / "config/tmux/spark-theme.conf"
+    if sparklib.have("tmux") and theme.exists() and tmux_opted_in():
+        _quiet(["tmux", "-N", "source-file", "-q", str(theme)])
+
+
+def reload_desktop() -> bool:
+    """Make running apps pick up the freshly rendered files. Only on a display that i3
+    runs: from a GNOME terminal (or over SSH) the files are rendered for the next Spark i3
+    login and nothing else is touched (no bar or picom over GNOME). False then."""
+    if not os.environ.get("DISPLAY") or not sparklib.have("i3-msg") or not sparklib.on_i3():
+        return False
+    spark = Path(SPARK)
+    # spark-autostart's reload watcher re-applies the bar, wallpaper, xrdb and xsettingsd
+    # after an i3 reload; doing them here as well would relaunch the bar twice.
+    reapplied = _quiet(["i3-msg", "reload"]) and _watcher_reapplies()
+    if not reapplied:
+        launch = spark / "config/polybar/launch.sh"
+        if launch.exists() and sparklib.have("polybar"):
+            _detach([str(launch)])
+        colors = spark / "config/xresources/colors"
+        if colors.exists() and sparklib.have("xrdb"):
+            _quiet(["xrdb", "-nocpp", "-merge", str(colors)])
+        sparklib.pkill("xsettingsd", 1)   # SIGHUP: it re-reads its file; GTK apps follow live
+        wall = spark / "bin/spark-wallpaper"
+        if os.access(wall, os.X_OK):
+            _detach([str(wall), "set"])
+    if sparklib.have("dunst") and _running("dunst"):
+        restart_dunst()
+    sparklib.pkill("cava", 12)            # SIGUSR2: a running visualizer re-reads its colours
+    compositor = spark / "bin/spark-compositor"
+    if _running("picom") and os.access(compositor, os.X_OK):
+        _quiet([str(compositor), "reload"])   # picom.conf carries theme colours (glow, ...)
+    return True
+
+
+def apply(name: str) -> int:
+    if name not in sparklib.theme_names():
+        return die(f"no such theme '{name}' (have: {', '.join(sparklib.theme_names())})")
+    try:
+        with _lock():
+            render(name)
+            sparklib.conf_set("THEME", name)
+            # A theme made from a picture is shown with its picture, even when a style was
+            # pinned before (WALLPAPER_STYLE=<style> from the wallpaper picker or `style`).
+            if load(name).get("wallpaper") and sparklib.load_conf().get("WALLPAPER_STYLE", "theme") != "theme":
+                sparklib.conf_set("WALLPAPER_STYLE", "theme")
+    except (KeyError, ValueError, OSError) as exc:
+        print(f"spark-theme: {name}: {exc}", file=sys.stderr)
+        if not sys.stderr.isatty():
+            sparklib.notify("Theme not applied", f"{name}: {exc}", urgency="critical", icon="dialog-error")
+        sparklib.log(f"theme {name} not applied: {exc}")
+        return 1
+    theme = load(name)
+    sparklib.render_notify_icons(theme)   # the cards below already show the new colours
+    reload_tmux()                         # a running tmux, on any display (vims follow alone)
+    if not reload_desktop():
+        print(f"spark-theme: {name} is set; i3 does not run this display, so it shows at the "
+              "next Spark i3 login (or Super+Shift+R there)")
+        sparklib.log(f"theme set: {name} (not on an i3 display: nothing reloaded)")
+        return 0
+    sparklib.notify(f"Theme: {theme.get('name', name)}", "Colours updated across the desktop.",
+                    icon="preferences-desktop-theme")
+    sparklib.log(f"theme applied: {name}")
+    return 0
+
+
+# --------------------------------------------------------------------- check
+
+def validate(name: str) -> tuple[list[str], list[str]]:
+    """(errors, warnings) for one theme file."""
+    errors: list[str] = []
+    warns: list[str] = []
+    raw = sparklib.load_theme(name)
+    for key in COLOR_KEYS:
+        val = raw.get(key)
+        if val is None:
+            errors.append(f"missing colour '{key}'")
+        elif not HEX.fullmatch(val):
+            errors.append(f"'{key}' = {val!r} is not #rrggbb")
+    for key in ("name", "wallpaper_style"):
+        if not raw.get(key):
+            warns.append(f"no '{key}'")
+    derived = load(name)
+    for key in ("gtk_theme", "icon_theme"):
+        if not raw.get(key):
+            warns.append(f"no '{key}' (using {derived[key]}, the Yaru variant nearest the accent)")
+    wallpaper = raw.get("wallpaper")
+    if wallpaper and not (os.path.isabs(wallpaper) and os.path.isfile(wallpaper)):
+        warns.append(f"wallpaper '{wallpaper}' is not a file")
+    if not errors:
+        for fg, bg, need in CONTRAST_RULES:
+            ratio = contrast(raw[fg], raw[bg])
+            if ratio < need:
+                warns.append(f"{fg} on {bg} is {ratio:.1f}:1 (want {need:g}:1)")
+    return errors, warns
+
+
+def check(verbose: bool = False) -> int:
+    ok = True
+    names = sparklib.theme_names()
+    any_yaru = any(installed("themes", _yaru_gtk(v)) for v in YARU)
+    if not any_yaru:
+        print("note no Yaru themes installed here, so gtk_theme/icon_theme are not checked")
+    gone = missing_templates()
+    if gone and verbose:
+        print("note templates not written yet (skipped): " + ", ".join(f"templates/{t}" for t in gone))
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in names:
+            try:
+                errors, warns = validate(name)
+                if not errors:
+                    render(name, Path(tmp) / name, warn=False)
+            except (KeyError, ValueError, OSError) as exc:
+                errors, warns = [str(exc)], []
+            if any_yaru and not errors:
+                theme = load(name)
+                for key, kind in (("gtk_theme", "themes"), ("icon_theme", "icons")):
+                    if not installed(kind, theme[key]):
+                        warns.append(f"{key} '{theme[key]}' is not installed (GTK apps fall back to the default)")
+            if errors:
+                ok = False
+                print(f"FAIL {name}: " + "; ".join(errors))
+            else:
+                print(f"ok   {name}")
+            for w in warns:
+                print(f"warn {name}: {w}")
+            if verbose and not errors:
+                t = sparklib.load_theme(name)
+                print("     " + "  ".join(f"{fg}/{bg} {contrast(t[fg], t[bg]):.1f}" for fg, bg, _ in CONTRAST_RULES))
+    return 0 if ok else 1
+
+
+# --------------------------------------------------------------------- preview cards (swatches)
+# A small picture of each theme: its backdrop, a floating bar, a focused window with
+# highlighted code, two side windows and the 16 terminal colours. The rofi picker shows
+# them as cards (config/rofi/themes.rasi). PIL draws them; without PIL there are no cards.
+
+SWATCH_PX = 192          # = element-icon size in config/rofi/themes.rasi (drawn 1:1)
+SWATCH_VERSION = "1"     # bump when the drawing changes: every cached card is redrawn
+SWATCH_STAMP = f"{SWATCH_VERSION} {SWATCH_PX}"
+
+
+def swatch_dir() -> Path:
+    cache = os.environ.get("XDG_CACHE_HOME") or ""
+    base = Path(cache) if os.path.isabs(cache) else Path.home() / ".cache"
+    return base / "spark-desktop" / "swatches"
+
+
+def _mtime(path: str | Path) -> float:
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return 0.0
+
+
+def stale_swatches(names: list[str]) -> list[str]:
+    d = swatch_dir()
+    try:
+        current = (d / ".version").read_text().strip() == SWATCH_STAMP
+    except OSError:
+        current = False
+    todo = []
+    for name in names:
+        card = _mtime(d / f"{name}.png")
+        newest = _mtime(theme_file(name))
+        try:
+            wallpaper = sparklib.load_theme(name).get("wallpaper")
+        except OSError:
+            wallpaper = None
+        if wallpaper:
+            newest = max(newest, _mtime(wallpaper))
+        if not current or not card or card < newest:
+            todo.append(name)
+    return todo
+
+
+def have_modules(*mods: str) -> bool:
+    try:
+        return all(importlib.util.find_spec(m) is not None for m in mods)
+    except (ImportError, ValueError):
+        return False
+
+
+def find_python(mods: tuple[str, ...]) -> str | None:
+    """A python3 that can import `mods` (the system one with python3-numpy/-pil, else the
+    user's default env, as spark-wallpaper does), or None. Only the import is tested: a
+    venv's python is a link to the very binary that may have the modules system-wide.
+    Callers set NO_FALLBACK in the child, so this never loops."""
+    for cand in ("/usr/bin/python3", os.path.expanduser("~/envs/default/.venv/bin/python")):
+        if os.access(cand, os.X_OK) and _quiet([cand, "-I", "-c", "import " + ", ".join(mods)]):
+            return cand
+    return None
+
+
+def ensure_swatches(names: list[str], force: bool = False, prune: bool = False) -> dict[str, str]:
+    """name -> card path for every theme that has one (drawing missing or stale ones).
+    prune: also delete the cards of themes that are gone (names is every theme)."""
+    if prune:
+        for card in swatch_dir().glob("*.png"):
+            if card.stem not in names:
+                try:
+                    card.unlink()
+                except OSError:
+                    pass
+    todo = list(names) if force else stale_swatches(names)
+    if todo:
+        if have_modules("PIL"):
+            draw_swatches(todo)
+        elif not os.environ.get(NO_FALLBACK):
+            py = find_python(("PIL",))
+            if py:
+                try:
+                    subprocess.run([py, "-I", SELF, "swatch", "--force", *todo],
+                                   env={**os.environ, NO_FALLBACK: "1", "SPARK_HOME": SPARK},
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+    d = swatch_dir()
+    return {n: str(d / f"{n}.png") for n in names if (d / f"{n}.png").is_file()}
+
+
+def draw_swatches(names: list[str]) -> None:
+    d = swatch_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        current = (d / ".version").read_text().strip() == SWATCH_STAMP
+    except OSError:
+        current = False
+    if not current:   # .version must hold for every card in the dir: drop the old ones
+        for old in d.glob("*.png"):
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    for name in names:
+        try:
+            theme = load(name)
+            if any(not HEX.fullmatch(theme.get(k, "")) for k in COLOR_KEYS):
+                continue
+            draw_swatch(theme, d / f"{name}.png")
+        except Exception as exc:  # noqa: BLE001  (a broken image or theme must not stop the others)
+            sparklib.log(f"swatch for {name} failed: {exc}")
+    try:
+        (d / ".version").write_text(SWATCH_STAMP + "\n")
+    except OSError:
+        pass
+
+
+def draw_swatch(theme: dict[str, str], out: Path, px: int = SWATCH_PX) -> None:
+    from PIL import Image, ImageDraw, ImageFilter, ImageOps
+
+    lanczos = getattr(Image, "Resampling", Image).LANCZOS
+    ss = 4                                   # drawn 4x larger, then scaled down: smooth edges
+    size = px * ss
+    u = size / 168                           # the layout below is on a 168-unit grid
+
+    def rgb(key: str) -> tuple[int, int, int]:
+        h = theme[key].lstrip("#")
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+    def rgba(key: str, alpha: float = 1.0) -> tuple[int, int, int, int]:
+        return (*rgb(key), round(alpha * 255))
+
+    def box(x0: float, y0: float, x1: float, y1: float) -> list[int]:
+        return [round(x0 * u), round(y0 * u), round(x1 * u) - 1, round(y1 * u) - 1]
+
+    def glow(img: Image.Image, key: str, cx: float, cy: float, radius: float, strength: float) -> None:
+        d = max(2, round(2 * radius * u))
+        fall = Image.radial_gradient("L").resize((d, d), lanczos)
+        fall = fall.point(lambda v: round(strength * 255 * max(0.0, 1 - v / 128) ** 2.2))
+        layer = Image.new("RGBA", img.size, rgba(key, 0))
+        layer.paste(Image.new("RGBA", (d, d), rgba(key)), (round(cx * u - d / 2), round(cy * u - d / 2)), fall)
+        img.alpha_composite(layer)
+
+    # 1. backdrop: the theme's own picture, dimmed, else bg_dark -> bg with two soft glows
+    ramp = Image.linear_gradient("L").resize((size, size), lanczos)
+    card = Image.composite(Image.new("RGBA", (size, size), rgba("bg_dark")),
+                           Image.new("RGBA", (size, size), rgba("bg")), ramp)
+    picture = theme.get("wallpaper")
+    drew_picture = False
+    if picture and os.path.isfile(picture):
+        try:
+            with Image.open(picture) as im:
+                im.draft("RGB", (size * 2, size * 2))
+                shot = ImageOps.fit(im.convert("RGBA"), (size, size), lanczos)
+            card.alpha_composite(shot)            # transparent parts show the theme's bg
+            card.alpha_composite(Image.new("RGBA", (size, size), rgba("bg_dark", 0.42)))
+            drew_picture = True
+        except (OSError, ValueError):
+            drew_picture = False
+    if not drew_picture:
+        glow(card, "accent", 112, 64, 100, 0.85)
+        glow(card, "accent2", 18, 150, 84, 0.45)
+
+    draw = ImageDraw.Draw(card)
+
+    def shadow(x0: float, y0: float, x1: float, y1: float, r: float, key: str = "bg_dark",
+               alpha: float = 0.55, blur: float = 5, dy: float = 2.5) -> None:
+        # blur only the shadow's own neighbourhood: 5x faster than the whole canvas
+        rx0, ry0, rx1, ry1 = box(x0 - 3 * blur, y0 + dy - 3 * blur, x1 + 3 * blur, y1 + dy + 3 * blur)
+        rx0, ry0, rx1, ry1 = max(rx0, 0), max(ry0, 0), min(rx1 + 1, size), min(ry1 + 1, size)
+        layer = Image.new("RGBA", (rx1 - rx0, ry1 - ry0), (0, 0, 0, 0))
+        sx0, sy0, sx1, sy1 = box(x0, y0 + dy, x1, y1 + dy)
+        ImageDraw.Draw(layer).rounded_rectangle([sx0 - rx0, sy0 - ry0, sx1 - rx0, sy1 - ry0],
+                                                radius=round(r * u), fill=rgba(key, alpha))
+        card.alpha_composite(layer.filter(ImageFilter.GaussianBlur(blur * u)), dest=(rx0, ry0))
+
+    def pill(x0: float, y0: float, x1: float, y1: float, fill: tuple[int, int, int, int],
+             r: float | None = None, outline: tuple[int, int, int, int] | None = None,
+             width: float = 0) -> None:
+        rad = (y1 - y0) / 2 if r is None else r
+        draw.rounded_rectangle(box(x0, y0, x1, y1), radius=round(rad * u), fill=fill,
+                               outline=outline, width=round(width * u) if outline else 0)
+
+    # 2. the bar: three floating islands
+    for x0, x1 in ((8, 66), (72, 106), (112, 160)):
+        shadow(x0, 8, x1, 22, 7, alpha=0.50, blur=3, dy=1.5)
+    for x0, x1 in ((8, 66), (72, 106), (112, 160)):
+        pill(x0, 8, x1, 22, rgba("bg_alt", 0.92))
+    pill(13, 12, 27, 18, rgba("accent"))                       # focused workspace
+    for i, key in enumerate(("fg_dim", "fg_dim", "muted")):
+        cx = 34 + 8 * i
+        draw.ellipse(box(cx - 2, 13, cx + 2, 17), fill=rgba(key))
+    pill(78, 13.5, 100, 16.5, rgba("fg"))                      # the clock
+    for i, key in enumerate(("accent2", "ok", "warn")):
+        cx = 120 + 9 * i
+        draw.ellipse(box(cx - 2.2, 12.8, cx + 2.2, 17.2), fill=rgba(key))
+    pill(144, 13.5, 155, 16.5, rgba("fg_dim"))
+
+    # 3. windows: a focused editor (accent border, faint accent glow) and two side windows
+    # (square corners, like the real windows; the bar islands above stay pills)
+    shadow(8, 30, 102, 124, 0, key="accent", alpha=0.40, blur=7, dy=0)
+    shadow(8, 30, 102, 124, 0, alpha=0.60, blur=5, dy=3)
+    shadow(108, 30, 160, 74, 0, alpha=0.55, blur=4, dy=2.5)
+    shadow(108, 80, 160, 124, 0, alpha=0.55, blur=4, dy=2.5)
+    pill(8, 30, 102, 124, rgba("bg", 0.86), r=0, outline=rgba("accent"), width=2)
+    pill(108, 30, 160, 74, rgba("bg", 0.86), r=0, outline=rgba("border"), width=2)
+    pill(108, 80, 160, 124, rgba("bg", 0.86), r=0, outline=rgba("border"), width=2)
+
+    # editor: syntax-highlighted lines (keyword, name, string, comment, ...)
+    code = [
+        (0, [("color5", 11), ("color4", 17), ("fg_dim", 6)]),
+        (6, [("color6", 9), ("fg", 13), ("color2", 22)]),
+        (6, [("muted", 36)]),
+        (6, [("color3", 8), ("fg", 15), ("color1", 11)]),
+        (6, [("color4", 13), ("fg_dim", 5), ("color2", 17)]),
+        (0, [("fg", 9)]),
+    ]
+    y = 39.0
+    for indent, parts in code:
+        x = 16.0 + indent
+        for key, w in parts:
+            pill(x, y, x + w, y + 3.6, rgba(key))
+            x += w + 3
+        y += 9.2
+    # the prompt: accent chevron, typed text, block cursor
+    py = 108.5
+    draw.polygon([tuple(round(v * u) for v in p) for p in ((16, py), (20, py + 2.6), (16, py + 5.2))],
+                 fill=rgba("accent"))
+    pill(24, py + 0.8, 44, py + 4.4, rgba("fg"))
+    draw.rectangle(box(46.5, py - 0.6, 50, py + 5.8), fill=rgba("cursor"))
+
+    # top side window: a little monitor (bars in the status colours)
+    for i, (key, h) in enumerate((("ok", 16), ("accent2", 24), ("info", 12), ("warn", 20), ("urgent", 9))):
+        x0 = 115 + i * 8.4
+        pill(x0, 66 - h, x0 + 5, 66, rgba(key), r=1.6)
+    pill(115, 37, 140, 40, rgba("fg_dim"))
+    # bottom side window: a menu with the selection on the second row
+    pill(113, 96, 155, 105, rgba("bg_hl"), r=3)
+    for i, key in enumerate(("fg_dim", "accent", "fg_dim", "muted")):
+        y0 = 88 + i * 8.8
+        pill(117, y0, 117 + (30, 26, 22, 18)[i], y0 + 3.2, rgba(key))
+
+    # 4. the 16 terminal colours, two rows of chips (outlined: color0 is near the backdrop)
+    chip_w, gap = (152 - 7 * 3) / 8, 3
+    for row in range(2):
+        for i in range(8):
+            x0 = 8 + i * (chip_w + gap)
+            y0 = 133 + row * 15
+            pill(x0, y0, x0 + chip_w, y0 + 12, rgba(f"color{i + 8 * row}"), r=3.2,
+                 outline=rgba("border"), width=1)
+
+    # 5. round the card's corners (8 px at 192 px: concentric with the picker's ring), scale down
+    mask = Image.new("L", card.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, size - 1, size - 1], radius=round(7 * u), fill=255)
+    card.putalpha(mask)
+    card = card.resize((px, px), lanczos)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f".{out.name}.tmp")
+    card.save(tmp, "PNG")
+    os.replace(tmp, out)
+
+
+# --------------------------------------------------------------------- picker
+
+CHECK_GLYPH = "\U000f05e0"     # nf-md-check_circle, marks the current theme
+GRID_COLUMNS = 4               # = listview columns in config/rofi/themes.rasi
+GRID_ROWS = 2                  # rows on screen before the grid pages
+
+# Without cards (no PIL anywhere) the picker becomes a plain one-column list.
+LIST_LAYOUT = ("window { width: 480px; } "
+               "listview { columns: 1; lines: 8; fixed-columns: true; spacing: 4px; } "
+               "element { orientation: horizontal; children: [ element-text ]; "
+               "padding: 8px 14px; border-radius: 10px; } "
+               "element-text { horizontal-align: 0; }")
+FOOTER = ("<b>⏎</b> apply  ·  <b>ctrl+hjkl</b> move  ·  "
+          "from a picture: <b>spark-theme from-image FILE</b>")
+
+# Grid keys. config.rasi binds Ctrl+h/l to switching modes, which a single-page menu
+# treats as cancel, so those go (-kb-mode-* ''); then Ctrl+h/l and Left/Right move between
+# cards like Tab (Ctrl+j/k and Up/Down still move by row), and the entry's cursor keeps
+# Ctrl+b/Ctrl+f. Each key stays bound once: rofi refuses to start on a duplicate.
+GRID_KEYS = ["-kb-mode-next", "", "-kb-mode-previous", "",
+             "-kb-move-char-back", "Control+b", "-kb-move-char-forward", "Control+f",
+             "-kb-element-prev", "ISO_Left_Tab,Left,Control+h",
+             "-kb-element-next", "Tab,Right,Control+l"]
+
+
+def _rofi_theme(name: str) -> str | None:
+    for cand in (sparklib.rofi_theme(name), os.path.join(SPARK, "config", "rofi", f"{name}.rasi")):
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+def pick() -> int:
+    if not os.environ.get("DISPLAY"):
+        return die("the picker needs an X display; over SSH use `spark-theme list` and "
+                   "`spark-theme apply NAME`", 1)
+    current = sparklib.load_conf()["THEME"]
+    names, labels, from_picture = [], [], []
+    for name in sparklib.theme_names():
+        try:
+            t = load(name)
+        except (OSError, ValueError):
+            continue
+        names.append(name)
+        labels.append(t.get("name") or name)
+        from_picture.append(bool(t.get("wallpaper")))
+    if not names:
+        return die("no themes in themes/", 1)
+    cards = ensure_swatches(names, prune=True)
+    rows = []
+    for name, label, pic in zip(names, labels, from_picture):
+        text = sparklib.pango(label)
+        if name == current:
+            text += f"  {CHECK_GLYPH}"
+        opts = []
+        if name in cards:
+            opts.append(f"icon\x1f{cards[name]}")
+        opts.append(f"meta\x1f{name}{' picture image photo' if pic else ''}")
+        opts.append(f"info\x1f{name}")
+        rows.append(text + "\0" + "\x1f".join(opts))
+    sel = names.index(current) if current in names else 0
+    args = ["rofi", "-dmenu", "-i", "-p", "theme", "-format", "i", "-no-custom", "-markup-rows",
+            "-selected-row", str(sel), "-mesg", FOOTER]
+    if current in names:
+        args += ["-a", str(sel)]
+    rasi = _rofi_theme("themes") or _rofi_theme("menu")
+    if rasi:
+        args += ["-theme", rasi]
+    if cards and rasi and rasi.endswith("themes.rasi"):
+        # Page by page: line-by-line scrolling (config.rasi) counts cards, not rows, and
+        # would hide the first ones when the current theme sits further down. The grid
+        # only shrinks to fit when it has fewer cards than `lines`, so set the rows here.
+        lines = min(GRID_ROWS, -(-len(names) // GRID_COLUMNS))
+        args += ["-show-icons", "-scroll-method", "0", "-theme-str", f"listview {{ lines: {lines}; }}"]
+        args += GRID_KEYS
+    else:
+        # -kb-mode-*: in a single-page menu rofi treats Ctrl+h/l (config.rasi) as cancel
+        args += ["-kb-mode-next", "", "-kb-mode-previous", ""]
+        if not cards:
+            args += ["-theme-str", LIST_LAYOUT]
+    try:
+        res = sparklib.run(args, input="\n".join(rows) + "\n")
+    except OSError:
+        return die("rofi is not installed", 1)
+    choice = res.stdout.strip()
+    if res.returncode != 0 or not choice.isdigit() or int(choice) >= len(names):
+        return 0
+    return apply(names[int(choice)])
+
+
+# --------------------------------------------------------------------- from-image
+
+SEMANTIC_HUES = {   # OKLCH hues of the ANSI colours (and the alert colours built on them)
+    "red": 22.0, "green": 142.0, "yellow": 88.0, "blue": 258.0, "magenta": 322.0,
+    "cyan": 200.0, "amber": 62.0,
+}
+SEMANTIC_L = {"red": 0.72, "green": 0.80, "yellow": 0.85, "blue": 0.73, "magenta": 0.75,
+              "cyan": 0.82, "amber": 0.80}
+# Chroma for a vivid picture; a dull one gets 60 % of it. Cyan and yellow are capped
+# lowest: at these lightnesses they turn neon first.
+SEMANTIC_C = {"red": 0.165, "green": 0.15, "yellow": 0.13, "blue": 0.14, "magenta": 0.145,
+              "cyan": 0.105, "amber": 0.15}
+
+
+class Cluster:
+    __slots__ = ("L", "C", "H", "w")
+
+    def __init__(self, L: float, a: float, b: float, w: float):
+        self.L, self.C, self.H, self.w = L, math.hypot(a, b), math.degrees(math.atan2(b, a)) % 360, w
+
+
+def _np_oklab(rgb):  # numpy: (n, 3) sRGB 0..1 -> (n, 3) OKLab
+    import numpy as np
+    lin = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+    m1 = np.array([[0.4122214708, 0.5363325363, 0.0514459929],
+                   [0.2119034982, 0.6806995451, 0.1073969566],
+                   [0.0883024619, 0.2817188376, 0.6299787005]])
+    m2 = np.array([[0.2104542553, 0.7936177850, -0.0040720468],
+                   [1.9779984951, -2.4285922050, 0.4505937099],
+                   [0.0259040371, 0.7827717662, -0.8086757660]])
+    return np.cbrt(lin @ m1.T) @ m2.T
+
+
+def _kmeans(x, k: int, seed: int = 7, iters: int = 40):
+    """Plain k-means (k-means++ seeding, fixed seed: the same picture gives the same theme)."""
+    import numpy as np
+    rng = np.random.default_rng(seed)
+    n = len(x)
+    centres = [x[rng.integers(n)]]
+    d2 = ((x - centres[0]) ** 2).sum(1)
+    while len(centres) < min(k, n) and d2.sum() > 1e-12:
+        centres.append(x[rng.choice(n, p=d2 / d2.sum())])
+        d2 = np.minimum(d2, ((x - centres[-1]) ** 2).sum(1))
+    c = np.array(centres)
+    labels = np.zeros(n, dtype=int)
+    for _ in range(iters):
+        labels = ((x[:, None, :] - c[None, :, :]) ** 2).sum(2).argmin(1)
+        new = np.array([x[labels == j].mean(0) if (labels == j).any() else c[j] for j in range(len(c))])
+        done = np.abs(new - c).max() < 1e-5
+        c = new
+        if done:
+            break
+    return c, np.bincount(labels, minlength=len(c))
+
+
+def analyse(path: str) -> dict:
+    """Colour clusters of the picture (k-means in OKLab on a small copy) and the tint of
+    its shadows."""
+    import numpy as np
+    from PIL import Image
+    box_filter = getattr(Image, "Resampling", Image).BOX
+    with Image.open(path) as im:
+        im.draft("RGB", (480, 480))          # JPEG: decode at a fraction of the size
+        im = im.convert("RGBA")
+        im.thumbnail((160, 160), box_filter)
+    px = np.asarray(im, dtype=np.float64).reshape(-1, 4) / 255.0
+    px = px[px[:, 3] > 0.5, :3]              # transparent pixels carry no colour
+    if not len(px):
+        raise ValueError("every pixel is transparent")
+    lab = _np_oklab(px)
+    centres, counts = _kmeans(lab, 12)
+    total = counts.sum()
+    clusters = [Cluster(*centres[j], counts[j] / total) for j in range(len(centres)) if counts[j]]
+    shadows = lab[np.argsort(lab[:, 0])[: max(1, len(lab) * 3 // 10)]]
+    sa, sb = shadows[:, 1].mean(), shadows[:, 2].mean()
+    ma, mb = lab[:, 1].mean(), lab[:, 2].mean()
+    return {
+        "clusters": clusters,
+        "shadow": (math.hypot(sa, sb), math.degrees(math.atan2(sb, sa)) % 360),
+        "mean": (math.hypot(ma, mb), math.degrees(math.atan2(mb, ma)) % 360),
+        "light": float(lab[:, 0].mean()),
+        "vivid": float(np.percentile(np.hypot(lab[:, 1], lab[:, 2]), 95)),
+    }
+
+
+def _vividness(c: Cluster, span: float = 0.25) -> float:
+    """Chroma that counts: colours lost in the dark say little about the picture."""
+    return c.C * min(1.0, max(0.2, (c.L - 0.15) / span))
+
+
+def hue_families(clusters: list[Cluster]) -> list[tuple[Cluster, float]]:
+    """Chromatic clusters grouped by hue (within 30 degrees), as (representative, weight)
+    pairs, best first. k-means cuts one big gradient (sky, sea) into several clusters;
+    grouping lets the gradient count as the one colour it is.
+
+    A family scores its most vivid member squared times its total weight to the 0.3: a
+    small vivid subject (a red flower) still beats a large dull field, and a large field
+    beats a small dull patch. Its representative (the accent's source) is a substantial
+    member the picture shows in its lighter parts: accents are light, and a crimson
+    shadow lifted to accent lightness turns pink, a colour that was never there."""
+    fams: list[list[Cluster]] = []
+    for c in sorted((c for c in clusters if c.C >= 0.035 and c.L >= 0.22), key=lambda c: -c.w):
+        for fam in fams:
+            if hue_diff(c.H, fam[0].H) <= 30:
+                fam.append(c)
+                break
+        else:
+            fams.append([c])
+    scored = []
+    for fam in fams:
+        weight = sum(c.w for c in fam)
+        members = [c for c in fam if c.w >= 0.01] or fam
+        rep = max(members, key=lambda c: _vividness(c, 0.45) * c.w ** 0.25)
+        best = max(_vividness(c) for c in members)
+        scored.append((best ** 2 * weight ** 0.3, rep, weight))
+    scored.sort(key=lambda s: -s[0])
+    return [(rep, weight) for _, rep, weight in scored]
+
+
+def build_palette(info: dict) -> dict[str, str]:
+    """A complete dark palette from analyse()'s result, every contrast rule guaranteed."""
+    clusters: list[Cluster] = info["clusters"]
+    # 95th-percentile chroma: 0 for a grey picture, about 0.2 for a vivid one
+    vivid = min(1.0, max(0.0, (info["vivid"] - 0.05) / 0.15))
+    families = hue_families(clusters)
+
+    # ---- accents
+    if families:
+        a1 = families[0][0]
+        acc_h = a1.H
+        acc_c = min(max(a1.C * 1.15, 0.10), 0.17)
+        acc_l = min(max(a1.L, 0.72), 0.82)
+        far = [rep for rep, _ in families[1:] if hue_diff(rep.H, acc_h) >= 40]
+    else:                                     # (near) monochrome: tint, else a calm blue
+        tint_c, tint_h = info["mean"]
+        acc_h = tint_h if tint_c >= 0.004 else 250.0
+        acc_c, acc_l, far = 0.10, 0.78, []
+    if far:
+        a2 = far[0]
+        acc2_h, acc2_c, acc2_l = a2.H, min(max(a2.C * 1.1, 0.08), 0.15), min(max(a2.L, 0.74), 0.84)
+    else:   # an analogous companion: toward blue, or past it for an accent that is bluish
+        if hue_diff(acc_h, 220) < 60:
+            acc2_h = (acc_h + 40) % 360
+        else:
+            acc2_h = min(((acc_h + 40) % 360, (acc_h - 40) % 360), key=lambda h: hue_diff(h, 220))
+        acc2_c, acc2_l = acc_c * 0.8, 0.80
+
+    # ---- neutrals: tinted like the picture's shadows (else like the accent)
+    sh_c, sh_h = info["shadow"]
+    if sh_c >= 0.006:
+        n_h, n_c = sh_h, 0.010 + min(sh_c, 0.06) * 0.28
+    else:
+        n_h, n_c = acc_h, 0.010
+    if 20 <= n_h <= 110:                      # warm greys turn muddy: keep them quieter
+        n_c = min(n_c, 0.018)
+    elif n_h >= 330 or n_h < 20:              # and reds turn to wine
+        n_c = min(n_c, 0.022)
+    bg = lch_hex(0.225, n_c, n_h)
+    bg_dark = lch_hex(0.198, n_c * 0.9, n_h)
+    bg_alt = lch_hex(0.262, n_c * 1.15, n_h)
+    bg_hl = lch_hex(0.310, n_c * 1.35, n_h)
+    border = lch_hex(0.390, n_c * 1.6, n_h)
+    fg = readable(0.885, min(n_c * 1.6, 0.04), n_h, bg_alt, 7.0)
+    fg = readable(*oklch(fg), bg, 7.0)
+    fg_dim = readable(0.785, min(n_c * 1.6, 0.045), n_h, bg_alt, 4.5)
+    muted = readable(0.540, min(n_c * 2.0, 0.06), n_h, bg, 3.0)
+
+    accent = readable(acc_l, acc_c, acc_h, bg_hl, 3.0)
+    accent = readable(*oklch(accent), bg, 4.5)
+    accent2 = readable(acc2_l, acc2_c, acc2_h, bg, 4.5)
+    on_accent = bg_dark if contrast(bg_dark, accent) >= 4.5 else readable(0.16, n_c, n_h, accent, 4.5)
+
+    # ---- terminal and alert colours: fixed hues, nudged toward the picture's own
+    pool = [c for c in clusters if c.C >= 0.035]
+
+    def hue(base: str) -> float:
+        h = SEMANTIC_HUES[base]
+        near = [c for c in pool if hue_diff(c.H, h) <= 35]
+        if near:
+            c = min(near, key=lambda c: hue_diff(c.H, h))
+            delta = (c.H - h + 180) % 360 - 180
+            h = (h + max(-12.0, min(12.0, 0.4 * delta))) % 360
+        return h
+
+    def tone(base: str, bright: bool = False, away_from: float | None = None) -> str:
+        h = hue(base)
+        if away_from is not None and hue_diff(h, away_from) < 22:   # keep alerts unlike the accent
+            delta = (h - away_from + 180) % 360 - 180
+            h = (away_from + (22 if delta >= 0 else -22)) % 360
+        L = SEMANTIC_L[base] + (0.05 if bright else 0.0)
+        C = SEMANTIC_C[base] * (0.6 + 0.4 * vivid) * (1.06 if bright else 1.0)
+        return readable(L, C, h, bg, 4.5)
+
+    acc_hue = oklch(accent)[2]
+    pal = {
+        "bg": bg, "bg_dark": bg_dark, "bg_alt": bg_alt, "bg_hl": bg_hl, "border": border,
+        "fg": fg, "fg_dim": fg_dim, "muted": muted,
+        "accent": accent, "accent2": accent2, "on_accent": on_accent,
+        "urgent": tone("red", away_from=acc_hue), "warn": tone("amber", away_from=acc_hue),
+        "ok": tone("green"), "info": tone("blue"),
+    }
+    names = ("red", "green", "yellow", "blue", "magenta", "cyan")
+    pal["color0"] = lch_hex(0.300, n_c * 1.2, n_h)
+    pal["color8"] = readable(0.520, n_c * 1.5, n_h, bg, 3.0)
+    for i, base in enumerate(names, start=1):
+        pal[f"color{i}"] = tone(base)
+        pal[f"color{i + 8}"] = tone(base, bright=True)
+    pal["color7"] = fg_dim
+    pal["color15"] = readable(0.95, min(n_c * 1.2, 0.03), n_h, bg, 7.0)
+    pal["cursor"] = accent
+    pal["cursor_text"] = on_accent
+    sel = mix(bg, accent, 0.28)
+    while contrast(fg, sel) < 4.5:
+        sel = mix(bg, sel, 0.25)
+    pal["selection_bg"] = sel
+    pal["selection_fg"] = fg
+    return pal
+
+
+def palette_problems(pal: dict[str, str]) -> list[str]:
+    """Every rule from-image promises, re-measured on the final hex values."""
+    rules = CONTRAST_RULES + [("fg", "bg_alt", 7.0), ("fg_dim", "bg_alt", 4.5), ("muted", "bg", 3.0),
+                              ("accent", "bg_hl", 3.0), ("accent2", "bg", 4.5), ("color8", "bg", 3.0),
+                              ("selection_fg", "selection_bg", 4.5), ("cursor_text", "cursor", 4.5)]
+    rules += [(k, "bg", 4.5) for k in ("urgent", "warn", "ok", "info")]
+    rules += [(f"color{i}", "bg", 4.5) for i in list(range(1, 8)) + list(range(9, 16))]
+    return [f"{a} on {b}: {contrast(pal[a], pal[b]):.2f}:1 < {n:g}:1"
+            for a, b, n in rules if contrast(pal[a], pal[b]) < n]
+
+
+def slug(text: str) -> str:
+    """A theme id (it ends up in file names): ascii letters, digits and dashes."""
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40].strip("-")
+
+
+def theme_text(label: str, image: str, pal: dict[str, str], gtk: str, icons: str) -> str:
+    lines = [
+        f"{FROM_IMAGE_MARK} from {image} ({time.strftime('%Y-%m-%d')}).",
+        "# Running it again with the same name replaces this file; to keep hand edits, delete",
+        "# this header first. Format: key=value, one per line; colours are #rrggbb.",
+        f"name={label}",
+        "wallpaper_style=image",
+        f"wallpaper={image}",
+        f"gtk_theme={gtk}",
+        f"icon_theme={icons}",
+        "",
+    ]
+    groups = [["bg", "bg_dark", "bg_alt", "bg_hl", "border", "fg", "fg_dim", "muted", "accent",
+               "accent2", "on_accent", "urgent", "warn", "ok", "info"],
+              [f"color{i}" for i in range(16)],
+              ["cursor", "cursor_text", "selection_bg", "selection_fg"]]
+    for group in groups:
+        lines += [f"{k}={pal[k]}" for k in group] + [""]
+    return "\n".join(lines)
+
+
+def preview(pal: dict[str, str]) -> str:
+    """The palette as coloured blocks for a 24-bit terminal."""
+    def block(key: str) -> str:
+        r, g, b = (round(c * 255) for c in hex_rgb(pal[key]))
+        return f"\033[48;2;{r};{g};{b}m    \033[0m"
+
+    rows = []
+    for keys in (["bg_dark", "bg", "bg_alt", "bg_hl", "border", "muted", "fg_dim", "fg"],
+                 ["accent", "accent2", "urgent", "warn", "ok", "info", "selection_bg", "on_accent"],
+                 [f"color{i}" for i in range(8)], [f"color{i}" for i in range(8, 16)]):
+        rows.append("  " + " ".join(block(k) for k in keys))
+    return "\n".join(rows)
+
+
+def from_image(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="spark-theme from-image",
+                                 description="Build a dark theme from a picture's colours.")
+    ap.add_argument("image", help="a picture file (JPEG, PNG, WebP, ...)")
+    ap.add_argument("--name", help="theme name (default: from the file name)")
+    ap.add_argument("--apply", action="store_true", help="switch to the new theme right away")
+    ap.add_argument("--force", action="store_true",
+                    help="replace an existing hand-made theme of that name (never the built-in ones)")
+    args = ap.parse_args(argv)
+
+    image = os.path.realpath(os.path.expanduser(args.image))
+    if not os.path.isfile(image):
+        return die(f"no such file: {args.image}")
+    if re.search(r"[\x00-\x1f\x7f]", image):   # it goes on one line of the theme file
+        return die("the picture's path contains control characters (a newline?); rename it")
+    if not have_modules("numpy", "PIL"):
+        py = None if os.environ.get(NO_FALLBACK) else find_python(("numpy", "PIL"))
+        if not py:
+            return die("from-image needs numpy and PIL: sudo apt install python3-numpy python3-pil", 1)
+        os.environ[NO_FALLBACK] = "1"
+        os.environ["SPARK_HOME"] = SPARK
+        os.execv(py, [py, "-I", SELF, "from-image", *argv])
+
+    label = re.sub(r"[\x00-\x1f\x7f]+", " ", args.name or "").strip()   # one line in the file
+    if not label:
+        stem = re.sub(r"[_\-.]+", " ", Path(image).stem).strip()
+        label = " ".join(w.capitalize() for w in stem.split())[:40] or "Picture"
+    elif label == label.lower() and " " not in label:
+        label = label.replace("-", " ").title()
+    theme_id = slug(args.name or "") or slug(label) or slug(Path(image).stem) or "picture"
+    if theme_id in BUILTIN:
+        return die(f"'{theme_id}' is a built-in theme; pick another --name")
+    dest = theme_file(theme_id)
+    if dest.exists() and not args.force:
+        try:
+            ours = dest.read_text().startswith(FROM_IMAGE_MARK)
+        except OSError:
+            ours = False
+        if not ours:
+            return die(f"themes/{theme_id}.theme exists and was not made from a picture; "
+                       "use --force to replace it, or another --name")
+
+    try:
+        info = analyse(image)
+    except Exception as exc:  # noqa: BLE001  (PIL raises many kinds for a bad file)
+        return die(f"cannot read {args.image} as a picture: {exc}", 1)
+    pal = build_palette(info)
+    bad = palette_problems(pal)
+    if bad:                                   # cannot happen; refuse rather than write a bad theme
+        return die("palette failed its contrast rules: " + "; ".join(bad), 1)
+    gtk, icons = yaru_for(pal["accent"])
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    sparklib.atomic_write(dest, theme_text(label, image, pal, gtk, icons))
+    try:
+        draw_swatches([theme_id])
+    except Exception:  # noqa: BLE001  (the card is a nicety)
+        pass
+
+    print(f"wrote themes/{theme_id}.theme  ({label}, from {Path(image).name})")
+    if sys.stdout.isatty():
+        print(preview(pal))
+    print(f"  accent {pal['accent']}  accent2 {pal['accent2']}  GTK {gtk}  "
+          f"fg/bg {contrast(pal['fg'], pal['bg']):.1f}:1  accent/bg {contrast(pal['accent'], pal['bg']):.1f}:1")
+    sparklib.log(f"theme {theme_id} made from {image}")
+    if args.apply:
+        return apply(theme_id)
+    print(f"switch to it with: spark-theme apply {theme_id}")
+    return 0
+
+
+# --------------------------------------------------------------------- main
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        return pick()
+    cmd, rest = argv[0], argv[1:]
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if cmd == "list":
+        current = sparklib.load_conf()["THEME"]
+        for n in sparklib.theme_names():
+            print(("* " if n == current else "  ") + n)
+        return 0
+    if cmd == "current":
+        print(sparklib.load_conf()["THEME"])
+        return 0
+    if cmd == "render":
+        name = rest[0] if rest else sparklib.load_conf()["THEME"]
+        if name not in sparklib.theme_names():
+            return die(f"no such theme '{name}' (have: {', '.join(sparklib.theme_names())})")
+        try:
+            for target in render(name):
+                print(f"rendered {target}")
+        except (KeyError, ValueError, OSError) as exc:
+            return die(str(exc), 1)
+        sparklib.render_notify_icons(load(name))   # notification glyphs (cache only)
+        return 0
+    if cmd == "apply" and rest:
+        return apply(rest[0])
+    if cmd == "pick":
+        return pick()
+    if cmd == "check":
+        return check(verbose=any(a in ("-v", "--verbose") for a in rest))
+    if cmd == "from-image":
+        return from_image(rest)
+    if cmd == "swatch":
+        force = "--force" in rest
+        names = [a for a in rest if not a.startswith("-")] or sparklib.theme_names()
+        unknown = [n for n in names if n not in sparklib.theme_names()]
+        if unknown:
+            return die(f"no such theme: {', '.join(unknown)}")
+        cards = ensure_swatches(names, force=force)
+        for n in names:
+            if n in cards:
+                print(cards[n])
+        if len(cards) < len(names):
+            return die("drawing the cards needs PIL (python3-pil)", 1)
+        return 0
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

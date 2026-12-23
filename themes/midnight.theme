@@ -1,0 +1,47 @@
+# Midnight: Tokyo Night (night), purple accent. Pairs with the "Midnight Powerline"
+# p10k prompt (its colours 141 purple, 117 sky, 150 green, 203 red).
+# Format: key=value, one per line, no inline comments. Colours are #rrggbb; name,
+# wallpaper_style, gtk_theme and icon_theme are plain strings (gtk_theme/icon_theme: the
+# Yaru accent variant nearest the accent). Read by spark-theme and lib/.
+name=Midnight
+wallpaper_style=aurora
+gtk_theme=Yaru-purple-dark
+icon_theme=Yaru-purple
+
+bg=#1a1b26
+bg_dark=#16161e
+bg_alt=#1f2335
+bg_hl=#292e42
+border=#3b4261
+fg=#c0caf5
+fg_dim=#a9b1d6
+muted=#565f89
+accent=#bb9af7
+accent2=#7dcfff
+on_accent=#16161e
+urgent=#f7768e
+warn=#e0af68
+ok=#9ece6a
+info=#7aa2f7
+
+color0=#15161e
+color1=#f7768e
+color2=#9ece6a
+color3=#e0af68
+color4=#7aa2f7
+color5=#bb9af7
+color6=#7dcfff
+color7=#a9b1d6
+color8=#414868
+color9=#ff899d
+color10=#9fe044
+color11=#faba4a
+color12=#8db0ff
+color13=#c7a9ff
+color14=#a4daff
+color15=#c0caf5
+
+cursor=#c0caf5
+cursor_text=#1a1b26
+selection_bg=#283457
+selection_fg=#c0caf5

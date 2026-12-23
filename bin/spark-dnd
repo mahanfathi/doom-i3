@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# spark-dnd: do-not-disturb (Super+Alt+n, the bar's bell). Pausing dunst keeps notifications
+# queued instead of shown; they appear when it is turned off again.
+#   status prints "on" (paused) or "off" for the bar's dnd module, quietly and fast.
+SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
+# shellcheck source=../lib/spark.sh
+. "$SPARK/lib/spark.sh"
+set -u -o pipefail
+
+usage() { echo "usage: spark-dnd toggle|on|off|status"; }
+
+paused() { [ "$(timeout 2 dunstctl is-paused 2>/dev/null)" = true ]; }
+
+set_paused() {  # set_paused true|false|toggle
+  if ! have dunstctl; then
+    spark_log "dunstctl not found (apt package dunst)"
+    return 1
+  fi
+  timeout 2 dunstctl set-paused "$1" >/dev/null 2>&1 || return 1
+  spark_polybar_hook dnd
+  # A notification can only be seen once dunst runs again, so confirm only that direction.
+  paused || spark_notify -u low -t 2000 -i preferences-system-notifications "Do not disturb off" "Notifications are back."
+}
+
+case "${1:-}" in
+  status) if have dunstctl && paused; then echo on; else echo off; fi ;;
+  on) set_paused true ;;
+  off) set_paused false ;;
+  toggle) set_paused toggle ;;
+  -h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

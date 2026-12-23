@@ -1,0 +1,266 @@
+#!/usr/bin/env bash
+# spark-input: keyboard repeat, Caps Lock behaviour and mouse settings for the i3 session.
+#
+# Reads KEY_REPEAT, CAPS, MOUSE_NATURAL_SCROLL and MOUSE_ACCEL from spark.conf. Called by
+# spark-autostart (start and every i3 reload), by spark-hotplug when a keyboard or mouse
+# appears, by spark-ime after an ibus engine switch (which resets XKB options) and by the
+# command palette (caps-toggle). Quiet when there is nothing to do, e.g. no libinput devices.
+
+SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
+# shellcheck source=../lib/spark.sh
+. "$SPARK/lib/spark.sh"
+set -u -o pipefail
+
+usage() {
+  cat <<'EOF'
+usage: spark-input [apply | caps MODE [--save] | caps-reapply | caps-toggle | status] [--force]
+
+  apply         key repeat (KEY_REPEAT), Caps Lock (CAPS) and mouse settings from spark.conf
+  caps MODE     set Caps Lock for this session: esc-ctrl (tap = Esc, hold = Ctrl), esc,
+                ctrl or off; --save also writes CAPS=MODE to spark.conf
+  caps-reapply  re-apply the current Caps mode (ibus engine switches reset XKB options)
+  caps-toggle   flip esc-ctrl <-> off and save it in spark.conf
+  status        show the settings and what X currently has
+  --force       act even when i3 does not run this display (e.g. GNOME runs it)
+EOF
+}
+
+CAPS_OVERRIDE="$SPARK_RUN/caps"   # `caps MODE` without --save lasts until logout or `apply`
+
+# --- helpers ------------------------------------------------------------------------------
+foreign_desktop() {  # true when i3 does not run this display (GNOME, ...): its X server says
+  ! spark_on_i3
+}
+
+effective_caps() {  # the Caps mode in force: the session override, else CAPS from spark.conf
+  local m=""
+  [ -r "$CAPS_OVERRIDE" ] && read -r m <"$CAPS_OVERRIDE"
+  printf '%s\n' "${m:-$CAPS}"
+}
+
+caps_label() {
+  case "$1" in
+    esc-ctrl) echo "tap = Esc, hold = Ctrl" ;;
+    esc) echo "Esc" ;;
+    ctrl) echo "Ctrl" ;;
+    off) echo "normal (Caps Lock)" ;;
+    *) echo "$1" ;;
+  esac
+}
+
+xcape_stop() {
+  spark_pkill xcape 2>/dev/null || return 0
+  for _ in 1 2 3 4 5 6 7 8 9 10; do   # two xcapes would send two Escapes per tap
+    spark_running xcape || return 0
+    sleep 0.05
+  done
+  spark_pkill -KILL xcape 2>/dev/null
+  return 0
+}
+
+xcape_start() {
+  if ! have xcape; then
+    spark_log "xcape is not installed: Caps Lock is Ctrl only (apt install xcape)"
+    return 0
+  fi
+  # 8>&- : the daemon must not inherit our lock. setsid: survive the calling terminal.
+  setsid -f xcape -e 'Caps_Lock=Escape' 8>&- >/dev/null 2>&1 </dev/null
+}
+
+caps_unlock() {  # caps_unlock → release a latched Caps Lock before the Caps key stops being one
+  # With CAPS=off the key locks upper case; once it becomes Ctrl or Esc nothing could
+  # release the lock again. One Caps_Lock tap under the plain mapping does: xcape is
+  # stopped first (under esc-ctrl it would turn the tap into an Escape for the window).
+  have xset && have xdotool || return 0
+  xset q 2>/dev/null | grep -q 'Caps Lock: *on' || return 0
+  xcape_stop
+  have setxkbmap && setxkbmap -option '' 2>/dev/null
+  xdotool key Caps_Lock 2>/dev/null
+  spark_log "Caps Lock was on: released it before the Caps key changed meaning"
+}
+
+caps_apply() {  # caps_apply MODE RESTART_XCAPE(1|0)
+  local mode="$1" restart="$2" opt=""
+  case "$mode" in
+    esc-ctrl) opt=caps:ctrl_modifier ;;   # Caps is a Ctrl; xcape turns a lone tap into Esc
+    esc) opt=caps:escape ;;
+    ctrl) opt=ctrl:nocaps ;;
+    off) ;;
+    *)
+      echo "spark-input: unknown Caps mode '$mode' (esc-ctrl | esc | ctrl | off)" >&2
+      spark_log "CAPS='$mode' is not esc-ctrl, esc, ctrl or off; Caps Lock left as is"
+      return 2
+      ;;
+  esac
+  [ "$mode" = off ] || caps_unlock
+  if have setxkbmap; then
+    # -option '' first: clear what an earlier mode (or ibus) left, then add ours
+    if [ -n "$opt" ]; then
+      setxkbmap -option '' -option "$opt" || spark_log "setxkbmap -option $opt failed"
+    else
+      setxkbmap -option '' || spark_log "setxkbmap -option '' failed"
+    fi
+  else
+    spark_log "setxkbmap missing (apt install x11-xkb-utils); Caps Lock left as is"
+  fi
+  if [ "$mode" = esc-ctrl ]; then
+    # xcape keys on keycodes, which XKB option changes do not move: a running one keeps
+    # working, so caps-reapply leaves it alone instead of opening a gap on every ibus switch
+    if [ "$restart" = 1 ] || ! spark_running xcape; then
+      xcape_stop
+      xcape_start
+    fi
+  else
+    xcape_stop
+  fi
+}
+
+apply_repeat() {
+  have xset || return 0
+  local delay="" rate=""
+  read -r delay rate _ <<<"$KEY_REPEAT"
+  if [[ "$delay" =~ ^[0-9]+$ && "$rate" =~ ^[0-9]+$ ]]; then
+    xset r on
+    xset r rate "$delay" "$rate" || spark_log "xset r rate $delay $rate failed"
+  else
+    spark_log "KEY_REPEAT='$KEY_REPEAT' is not \"<delay ms> <rate>\"; key repeat left as is"
+  fi
+}
+
+mouse_values() {  # sets NS (1|0|"") and ACCEL (number|"") from spark.conf, logging bad values
+  case "${MOUSE_NATURAL_SCROLL,,}" in
+    on|1|true|yes) NS=1 ;;
+    off|0|false|no) NS=0 ;;
+    *) NS=""; spark_log "MOUSE_NATURAL_SCROLL='$MOUSE_NATURAL_SCROLL' is not on/off; left as is" ;;
+  esac
+  ACCEL="$MOUSE_ACCEL"
+  if ! awk -v a="$ACCEL" 'BEGIN { exit !(a ~ /^-?([0-9]+\.?[0-9]*|\.[0-9]+)$/ && a + 0 >= -1 && a + 0 <= 1) }'; then
+    spark_log "MOUSE_ACCEL='$MOUSE_ACCEL' is not a number in -1..1; left as is"
+    ACCEL=""
+  fi
+}
+
+apply_mouse() {
+  have xinput || return 0
+  local id props NS ACCEL
+  mouse_values
+  # Every device with libinput's properties: mice, touchpads, trackballs. Keyboards lack them.
+  for id in $(xinput list --id-only 2>/dev/null); do
+    props=$(xinput list-props "$id" 2>/dev/null) || continue
+    if [ -n "$NS" ] && [[ "$props" == *"libinput Natural Scrolling Enabled ("* ]]; then
+      xinput set-prop "$id" "libinput Natural Scrolling Enabled" "$NS" 2>/dev/null ||
+        spark_log "could not set natural scrolling on input device $id"
+    fi
+    if [ -n "$ACCEL" ] && [[ "$props" == *"libinput Accel Speed ("* ]]; then
+      xinput set-prop "$id" "libinput Accel Speed" "$ACCEL" 2>/dev/null ||
+        spark_log "could not set accel speed on input device $id"
+    fi
+  done
+}
+
+need_x() {  # need_x → exit unless we may change this X display
+  if [ -z "${DISPLAY:-}" ]; then
+    echo "spark-input: no X display (DISPLAY is not set)" >&2
+    exit 1
+  fi
+  if [ "$FORCE" = 0 ] && foreign_desktop; then
+    echo "spark-input: i3 does not run this display (XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-unset}); its desktop manages input, nothing changed (--force to override)" >&2
+    exit 1
+  fi
+  # One change at a time: ibus switches, i3 reloads and hotplug can all land together.
+  exec 8>"$SPARK_RUN/input.lock" && flock -w 10 8
+  spark_conf_load   # re-read under the lock: a caps-toggle that ran meanwhile changed CAPS
+  return 0
+}
+
+status() {
+  local mode xq opts props id name ns accel shown=0 NS ACCEL
+  mode=$(effective_caps)
+  mouse_values 2>/dev/null
+  printf 'spark.conf  KEY_REPEAT="%s"  CAPS=%s  MOUSE_NATURAL_SCROLL=%s  MOUSE_ACCEL=%s\n' \
+    "$KEY_REPEAT" "$CAPS" "$MOUSE_NATURAL_SCROLL" "$MOUSE_ACCEL"
+  if [ "$mode" != "$CAPS" ]; then
+    printf 'session     Caps Lock set to %s for this session (spark-input caps)\n' "$mode"
+  fi
+  if [ -z "${DISPLAY:-}" ]; then
+    echo "X           no display (DISPLAY is not set)"
+    return 0
+  fi
+  if have xset && xq=$(xset q 2>/dev/null); then
+    printf 'repeat      %s\n' "$(awk '/auto repeat delay/ { print "delay " $4 " ms, " $7 " per second" }' <<<"$xq")"
+  fi
+  if have setxkbmap; then
+    opts=$(setxkbmap -query 2>/dev/null | awk '/^options:/ { print $2 }')
+    printf 'caps lock   %s  (xkb options: %s; xcape %s)\n' "$(caps_label "$mode")" "${opts:-none}" \
+      "$(spark_running xcape && echo running || echo 'not running')"
+  fi
+  have xinput || { echo "mouse       xinput not installed"; return 0; }
+  for id in $(xinput list --id-only 2>/dev/null); do
+    props=$(xinput list-props "$id" 2>/dev/null) || continue
+    [[ "$props" == *"libinput Accel Speed ("* || "$props" == *"libinput Natural Scrolling Enabled ("* ]] || continue
+    name=$(xinput list --name-only "$id" 2>/dev/null)
+    ns=$(awk -F'\t' '/libinput Natural Scrolling Enabled \(/ { print $NF }' <<<"$props")
+    accel=$(awk -F'\t' '/libinput Accel Speed \(/ { print $NF }' <<<"$props")
+    printf 'pointer     %s (id %s): natural scrolling %s, accel %s\n' "$name" "$id" "${ns:--}" "${accel:--}"
+    shown=$((shown + 1))
+  done
+  [ "$shown" -gt 0 ] || echo "pointer     no libinput mice or touchpads"
+}
+
+# --- main ---------------------------------------------------------------------------------
+FORCE=0
+SAVE=0
+ARGS=()
+for a in "$@"; do
+  case "$a" in
+    --force) FORCE=1 ;;
+    --save) SAVE=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) ARGS+=("$a") ;;
+  esac
+done
+set -- "${ARGS[@]}"
+
+case "${1:-apply}" in
+  apply)
+    need_x
+    rm -f "$CAPS_OVERRIDE"
+    caps_apply "$CAPS" 1   # keymap first: the repeat rate then lands on the final keyboard state
+    apply_repeat
+    apply_mouse
+    ;;
+  caps)
+    case "${2:-}" in
+      esc-ctrl|esc|ctrl|off) ;;
+      *) echo "spark-input: caps needs a mode: esc-ctrl | esc | ctrl | off" >&2; exit 2 ;;
+    esac
+    need_x
+    caps_apply "$2" 1
+    if [ "$SAVE" = 1 ]; then
+      spark_conf_set CAPS "$2"
+      rm -f "$CAPS_OVERRIDE"
+    else
+      printf '%s\n' "$2" >"$CAPS_OVERRIDE"
+    fi
+    ;;
+  caps-reapply)
+    need_x
+    caps_apply "$(effective_caps)" 0
+    ;;
+  caps-toggle)
+    need_x
+    if [ "$(effective_caps)" = off ]; then new=esc-ctrl; else new=off; fi
+    caps_apply "$new" 1
+    spark_conf_set CAPS "$new"
+    rm -f "$CAPS_OVERRIDE"
+    spark_notify -u low -i input-keyboard "Caps Lock: $(caps_label "$new")" \
+      "Saved in spark.conf (CAPS=$new)."
+    ;;
+  status)
+    status
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

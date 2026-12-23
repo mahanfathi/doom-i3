@@ -1,0 +1,483 @@
+#!/usr/bin/env bash
+# spark-autostart: start the session's helpers, or refresh them after an i3 reload.
+#
+# i3 runs this with `exec_always`, i.e. at start and after every in-place restart. i3 4.23
+# does NOT re-run exec_always on `reload`, so the first run also starts a small watcher
+# (--watch-reload) that follows i3's "reload" IPC event and re-applies then too.
+# The first run in an i3 instance does the full start; later runs re-apply the settings
+# and restart only the helpers that died. "First" is keyed on i3's IPC socket ($I3SOCK),
+# which survives an in-place restart (same pid, same socket).
+#
+# Every step is optional and quiet: a missing program or script is skipped, nothing is
+# started twice, and each long-running helper is detached (setsid) with its own log in
+# ~/.local/state/spark-desktop/. This script's own log is autostart.log there.
+
+SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
+# shellcheck source=../lib/spark.sh
+. "$SPARK/lib/spark.sh"
+set -u -o pipefail
+
+usage() {
+  cat <<'EOF'
+usage: spark-autostart [--full | --reapply] [--force]
+
+Run by i3 (exec_always). The first run per i3 instance starts everything in order:
+  monitors → X resources → xsettingsd → input → wallpaper → idle lock (xset, xss-lock) →
+  picom (spark-compositor start: the vendored v13, else the apt picom; bounded, so a
+  compositor that hangs never delays what follows) → dunst → polybar → polkit agent →
+  ibus → copyq → dex (XDG autostart) → spark-autotile, spark-hotplug, spark-wsnames
+  (WS_ICONS=on), reload watcher → a one-time welcome notification.
+Later runs (i3 reload or restart) re-apply X resources, xsettingsd, input, idle settings,
+wallpaper and polybar, and restart helpers that are no longer running. The reload
+watcher also restarts xss-lock within a minute if it dies (no idle lock otherwise).
+
+  --full          do the full start even if this i3 instance already had one
+  --reapply       only re-apply
+  --force         run even outside i3 (or under another desktop)
+  --watch-reload  (internal) follow i3 reloads and re-apply after each one
+  --idle-guard    (internal) start xss-lock if it is not running
+EOF
+}
+
+BIN="$SPARK/bin"
+MODE=""
+FORCE=0
+for a in "$@"; do
+  case "$a" in
+    -h|--help) usage; exit 0 ;;
+    --full) MODE=full ;;
+    --reapply) MODE=reapply ;;
+    --watch-reload) MODE=watch ;;
+    --idle-guard) MODE=idle ;;
+    --force) FORCE=1 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+
+watch_reload() {
+  # i3 announces `reload` as a workspace event with change "reload". The subscription ends
+  # when i3 restarts in place or exits: wait for it to come back, else stop. Single
+  # instance; fd 9 holds that lock, so nothing started from here may inherit it (9>&-).
+  # A minute without events also checks that xss-lock still runs: without it the screen
+  # never locks on idle, and nothing else would notice until the next reload.
+  spark_single_instance reload-watch
+  local tries rc
+  while :; do
+    i3-msg -t subscribe -m '["workspace"]' 2>/dev/null 9>&- | while :; do
+      IFS= read -r -t 60 line
+      rc=$?
+      if [ "$rc" -eq 0 ]; then
+        case "$line" in
+          *'"change":"reload"'*) "$BIN/spark-autostart" --reapply 9>&- ;;
+        esac
+      elif [ "$rc" -gt 128 ]; then                # 60 s without an event
+        spark_running xss-lock || "$BIN/spark-autostart" --idle-guard 9>&-
+      else
+        break                                     # EOF: i3 restarted or exited
+      fi
+    done
+    for ((tries = 0; tries < 20; tries++)); do
+      timeout 2 i3-msg -t get_version >/dev/null 2>&1 9>&- && break
+      sleep 0.5
+    done
+    [ "$tries" -lt 20 ] || exit 0   # i3 is gone: the session is over
+  done
+}
+if [ "$MODE" = watch ]; then
+  have i3-msg || exit 0
+  watch_reload
+  exit 0
+fi
+
+# One run at a time (i3 reloads can come in quick succession). With -o, flock(1) holds the
+# lock while this script runs but nothing started from here inherits it: a dunst or an
+# xcape holding it would make every later reload wait.
+if [ "${SPARK_AUTOSTART_LOCKED:-}" != 1 ] && have flock; then
+  SPARK_AUTOSTART_LOCKED=1 exec flock -o -w 60 "$SPARK_RUN/autostart.lock" "${BASH_SOURCE[0]}" "$@"
+fi
+unset SPARK_AUTOSTART_LOCKED
+
+logfile() {  # logfile NAME → $SPARK_STATE/NAME.log (rotated past 512 KB), or /dev/null
+  local f="$SPARK_STATE/$1.log" size
+  size=$(stat -c %s "$f" 2>/dev/null || echo 0)
+  [ "$size" -gt 524288 ] && mv -f "$f" "$f.1" 2>/dev/null
+  # A redirect that cannot open its file skips the command, so an unwritable state dir
+  # would stop every helper from starting: fall back to /dev/null instead.
+  if { : >>"$f"; } 2>/dev/null; then
+    printf '%s\n' "$f"
+  else
+    printf '/dev/null\n'
+  fi
+}
+
+# Our own output goes to autostart.log, unless someone runs this in a terminal.
+[ -t 1 ] || exec >>"$(logfile autostart)" 2>&1 </dev/null
+say() { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
+
+launch() {  # launch NAME CMD [ARGS...] → run CMD detached; its output goes to NAME.log
+  local name="$1" log
+  shift
+  log=$(logfile "$name")
+  printf '\n%s ---- %s\n' "$(date '+%F %T')" "$*" >>"$log"
+  if setsid -f "$@" >>"$log" 2>&1 </dev/null; then
+    say "started $name"
+  else
+    say "could not start $name (see $log)"
+  fi
+}
+
+running_f() {  # running_f PATTERN → a process of ours has PATTERN in its command line
+  spark_pgrep -f -- "$1" >/dev/null 2>&1
+}
+
+pick_config() {  # pick_config REL → ~/.config/REL (normally a link into the repo), else the repo copy
+  if [ -r "$HOME/.config/$1" ]; then
+    printf '%s\n' "$HOME/.config/$1"
+  elif [ -r "$SPARK/config/$1" ]; then
+    printf '%s\n' "$SPARK/config/$1"
+  fi
+}
+
+foreign_desktop() {  # true when another desktop (GNOME, ...) owns this display
+  local d=":${XDG_CURRENT_DESKTOP:-i3}:"
+  [[ "${d,,}" != *:i3:* ]]
+}
+
+# --- steps (each returns 0; a failure is logged, never fatal) ---------------------------------
+step_env() {
+  # Plain "i3" picked at login: nobody exported the session to D-Bus/systemd yet, so
+  # portals and D-Bus-activated apps would not find this display. spark-session does it
+  # itself (and sets SPARK_SESSION). PATH is never exported to systemd.
+  [ -n "${SPARK_SESSION:-}" ] && return 0
+  local vars=(DISPLAY XAUTHORITY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP
+              DESKTOP_SESSION GTK_IM_MODULE QT_IM_MODULE XMODIFIERS SDL_IM_MODULE)
+  if have dbus-update-activation-environment; then
+    timeout 10 dbus-update-activation-environment --systemd "${vars[@]}" ||
+      say "dbus-update-activation-environment failed"
+  fi
+  # Portals left over from a GNOME login still point at GNOME; they restart on demand.
+  if have systemctl; then
+    timeout 15 systemctl --user stop xdg-desktop-portal.service xdg-desktop-portal-gnome.service \
+      xdg-desktop-portal-gtk.service >/dev/null 2>&1
+  fi
+  return 0
+}
+
+step_display() {
+  # Monitors first: everything after (bar, wallpaper) depends on the layout. The hooks are
+  # skipped because polybar and the wallpaper are started below anyway.
+  [ -x "$BIN/spark-display" ] || return 0
+  timeout 30 "$BIN/spark-display" auto --no-hooks --quiet || say "spark-display auto failed (see spark.log)"
+  return 0
+}
+
+step_xrdb() {
+  have xrdb || return 0
+  local f
+  for f in "$SPARK/config/xresources/Xresources" "$SPARK/config/xresources/colors"; do
+    if [ -r "$f" ]; then
+      xrdb -nocpp -merge "$f" || say "xrdb could not merge $f"
+    fi
+  done
+  return 0
+}
+
+step_xsettingsd() {
+  have xsettingsd || return 0
+  local cfg
+  cfg=$(pick_config xsettingsd/xsettingsd.conf)
+  [ -n "$cfg" ] || return 0
+  if ! spark_running xsettingsd; then
+    launch xsettingsd xsettingsd -c "$cfg"
+  elif [ "$MODE" = reapply ]; then
+    spark_pkill -HUP xsettingsd && say "xsettingsd: reloaded $cfg"
+  fi
+  return 0
+}
+
+step_input() {
+  [ -x "$BIN/spark-input" ] || return 0
+  "$BIN/spark-input" apply || say "spark-input apply failed"
+  return 0
+}
+
+seconds() {  # seconds KEY VALUE DEFAULT → VALUE if it is a number of seconds, else DEFAULT
+  # (said once): a typo such as IDLE_LOCK=10m must not quietly turn the idle lock off
+  if [[ "$2" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$((10#$2))"
+    return 0
+  fi
+  say "$1=$2 is not a number of seconds; using $3" >&2   # stdout is the value
+  local mark="$SPARK_RUN/told-$1"
+  if [ "$(cat "$mark" 2>/dev/null)" != "$2" ]; then
+    printf '%s\n' "$2" >"$mark" 2>/dev/null
+    spark_notify -u normal -i dialog-warning "$1=$2 is not a number of seconds" \
+      "Using $3 s. Set $1 in spark.conf to a number of seconds (0 = never)."
+  fi
+  printf '%s\n' "$3"
+}
+
+step_idle() {
+  have xset || return 0
+  local idle dpms
+  idle=$(seconds IDLE_LOCK "$IDLE_LOCK" 300)
+  dpms=$(seconds DPMS_OFF "$DPMS_OFF" 600)
+  if [ "$idle" -gt 0 ]; then
+    xset s "$idle" 15   # screensaver after IDLE_LOCK s; xss-lock locks 15 s later
+    # Don't blank at the screensaver: the "Locking in 15 s" notice must stay visible
+    # (DPMS still turns the monitor off at DPMS_OFF).
+    xset s noblank
+  else
+    xset s off
+  fi
+  # Monitor power only (no standby/suspend stages). Some X servers (Xvfb, VNC) have no
+  # DPMS extension; xset then prints its whole usage text, so keep it out of the log.
+  if [ "$dpms" -gt 0 ]; then
+    xset +dpms dpms 0 0 "$dpms" >/dev/null 2>&1 || say "xset: no DPMS on this display; DPMS_OFF ignored"
+  else
+    xset -dpms >/dev/null 2>&1
+  fi
+  return 0
+}
+
+step_wallpaper() {
+  [ -x "$BIN/spark-wallpaper" ] || return 0
+  launch wallpaper "$BIN/spark-wallpaper" set   # detached: a first-time render takes ~2 s
+  return 0
+}
+
+step_picom() {
+  # spark-compositor runs the vendored picom v13 (themed rules, plus animations unless
+  # ANIMATIONS=off), else the apt picom with picom-legacy.conf. `start` is a no-op when
+  # COMPOSITOR=off or picom already runs, and never touches spark.conf or the bar.
+  [ -x "$BIN/spark-compositor" ] || return 0
+  have picom || [ -x "$SPARK/vendor/bin/picom" ] || return 0   # no picom at all: skip quietly
+  # Bounded (each picom start is too): the steps after this one must come up regardless.
+  timeout 40 "$BIN/spark-compositor" start || say "picom did not start (see picom.log)"
+  return 0
+}
+
+step_dunst() {
+  have dunst || return 0
+  spark_running dunst && return 0
+  local cfg
+  cfg=$(pick_config dunst/dunstrc)
+  if [ -n "$cfg" ]; then
+    launch dunst dunst -config "$cfg"
+  else
+    launch dunst dunst
+  fi
+  return 0
+}
+
+step_polybar() {
+  local l="$SPARK/config/polybar/launch.sh"
+  have polybar || return 0
+  if [ -x "$l" ]; then
+    launch polybar-launch "$l"   # quits running bars, then one bar per monitor (flock-safe)
+  elif [ -r "$l" ]; then
+    launch polybar-launch bash "$l"
+  fi
+  return 0
+}
+
+step_polkit() {
+  local agent=/usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1
+  [ -x "$agent" ] || return 0
+  running_f polkit-gnome-authentication-agent-1 && return 0   # comm is cut to 15 chars: match -f
+  launch polkit "$agent"
+  return 0
+}
+
+step_xss_lock() {
+  have xss-lock || return 0
+  spark_running xss-lock && return 0
+  if [ ! -x "$BIN/spark-lock" ]; then
+    say "xss-lock: bin/spark-lock missing; no lock on idle"
+    return 0
+  fi
+  # -n: "Locking in 15 s" when the screensaver starts; the lock follows after the cycle.
+  launch xss-lock xss-lock -n "$(printf '%q --notify' "$BIN/spark-lock")" -- "$BIN/spark-lock"
+  return 0
+}
+
+step_ime() {
+  [ -x "$BIN/spark-ime" ] || return 0
+  "$BIN/spark-ime" start || say "spark-ime start failed"
+  return 0
+}
+
+# CopyQ preferences we want ("registers"). Written once per version of this list, so a
+# later change in CopyQ's own preferences sticks. Option names: `copyq config` (7.1).
+COPYQ_SETTINGS=(
+  vi true                          # vi-style keys in its window: j/k, gg/G, / to search
+  maxitems 200                     # history length
+  check_selection false            # clipboard only, not every mouse selection
+  autostart false                  # never write ~/.config/autostart (GNOME stays as it is)
+  item_popup_interval 0            # no popup for each copy
+  clipboard_notification_lines 0
+  confirm_exit false               # no "really quit?" dialog at logout
+  disable_tray true                # no tray icon: Super+C opens the history (its raster scissors were the one off-palette colour on the bar)
+  # hide, not minimize, when closed: without a tray CopyQ otherwise maps its window at every
+  # server start, and i3 ignores a minimize (Esc, close_on_unfocus) so the window would stay
+  hide_main_window true
+  close_on_unfocus true            # the window behaves like a popup
+  editor "${TERMINAL_CMD:-alacritty} --class spark-float,spark-float -e ${EDITOR:-vim} %1"
+)
+
+copyq_job() {  # runs in the background: start the server hidden, then set our preferences
+  printf '\n%s ---- copyq --start-server hide\n' "$(date '+%F %T')"
+  # --start-server returns once the server is up. "hide" alone does not stop a tray-less
+  # CopyQ from mapping its main window at the start; hide_main_window (COPYQ_SETTINGS) does.
+  timeout 20 copyq --start-server hide || return 0
+  local want mark="$SPARK_STATE/copyq-configured"
+  for _ in $(seq 50); do
+    copyq visible >/dev/null 2>&1 && break
+    sleep 0.2
+  done
+  want=$(printf '%s=%s\n' "${COPYQ_SETTINGS[@]}")
+  [ "$(cat "$mark" 2>/dev/null)" = "$want" ] && return 0
+  if timeout 20 copyq config "${COPYQ_SETTINGS[@]}"; then
+    printf '%s\n' "$want" >"$mark"
+    # disable_tray takes effect only when the server starts: restart it this once.
+    timeout 10 copyq exit >/dev/null 2>&1
+    for _ in $(seq 25); do spark_running copyq || break; sleep 0.2; done
+    timeout 20 copyq --start-server hide || true
+    printf '%s ---- configured; server restarted\n' "$(date '+%F %T')"
+  fi
+  return 0
+}
+
+step_copyq() {
+  have copyq || return 0
+  spark_running copyq && return 0
+  (copyq_job) >>"$(logfile copyq)" 2>&1 </dev/null &
+  say "starting copyq"
+  return 0
+}
+
+step_dex() {
+  have dex || return 0
+  # XDG autostart (nm-applet, snap userd, ...), minus what this script runs itself: Debian's
+  # picom.desktop has no OnlyShowIn and would start a second compositor even with
+  # COMPOSITOR=off. dex lets the first directory win for each file name, so Hidden=true
+  # stand-ins listed first mask those entries without touching ~/.config/autostart.
+  local mask="$SPARK_RUN/autostart-mask" name paths d
+  local dirs=()
+  mkdir -p "$mask" || return 0
+  for name in picom compton dunst xsettingsd xss-lock copyq com.github.hluk.copyq \
+              polkit-gnome-authentication-agent-1 ibus-daemon; do
+    printf '[Desktop Entry]\nType=Application\nName=%s\nExec=true\nHidden=true\n' "$name" >"$mask/$name.desktop"
+  done
+  paths="$mask:${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+  IFS=: read -r -a dirs <<<"${XDG_CONFIG_DIRS:-/etc/xdg}"
+  for d in "${dirs[@]}"; do
+    [ -n "$d" ] && paths="$paths:$d/autostart"
+  done
+  launch dex dex --autostart --environment i3 --search-paths "$paths"
+  return 0
+}
+
+step_daemons() {
+  local name
+  for name in spark-autotile spark-hotplug spark-wsnames; do
+    [ -x "$BIN/$name" ] || continue
+    # App icons in the workspace names. polybar's launch.sh starts it too (and puts the
+    # plain names back when WS_ICONS=off); here it is restarted if it died.
+    if [ "$name" = spark-wsnames ] && [ "${WS_ICONS:-on}" != on ]; then continue; fi
+    spark_running "$name" && continue   # each is also single-instance via its own lock
+    launch "${name#spark-}" "$BIN/$name"
+  done
+  return 0
+}
+
+step_reload_watch() {
+  have i3-msg || return 0
+  [ -n "$SOCK" ] || return 0
+  # Free lock = no watcher (a live one holds it for as long as it runs).
+  flock -n "$SPARK_RUN/reload-watch.lock" true 2>/dev/null || return 0
+  launch reload-watch "$BIN/spark-autostart" --watch-reload
+  return 0
+}
+
+step_welcome() {
+  local mark="$SPARK_STATE/welcome-shown"
+  [ -e "$mark" ] && return 0
+  have notify-send || return 0
+  (
+    # wait for dunst so the message is neither lost nor shown by some other daemon
+    for _ in $(seq 50); do
+      spark_running dunst && break
+      sleep 0.2
+    done
+    sleep 2   # after the bar and wallpaper have settled
+    # Keys in the accent, padded to one column (the card's font is monospace), and no icon
+    # (category x-spark.plain, a rule in templates/dunstrc): Papirus' keyboard would be the
+    # only full-colour thing on a fresh desktop.
+    local acc body="" k
+    spark_theme_load "$THEME" 2>/dev/null
+    acc=${T_accent:-#bb9af7}
+    for k in 'Super+/|every shortcut, searchable' 'Super+;|the command palette (like :)' 'Super+Enter|a terminal'; do
+      body+=$(printf "<span foreground='%s'><b>%-13s</b></span>%s" "$acc" "${k%%|*}" "${k#*|}")$'\n'
+    done
+    if notify-send -a spark-desktop -u normal -t 15000 -c x-spark.plain \
+        "Welcome to Spark i3" "${body%$'\n'}"; then
+      date '+%F %T' >"$mark"
+    fi
+  ) >/dev/null 2>&1 </dev/null &
+  return 0
+}
+
+prune_markers() {  # forget i3 instances whose socket is gone (plain-i3 logins never clear them)
+  local m dir
+  [ -n "$SOCK" ] || return 0
+  dir=$(dirname -- "$SOCK")
+  for m in "$SPARK_RUN"/started-*; do
+    [ -e "$m" ] || continue
+    [ "$m" = "$MARKER" ] && continue
+    [ -S "$dir/${m##*/started-}" ] || rm -f -- "$m"
+  done
+}
+
+# --- main -----------------------------------------------------------------------------------
+if [ -z "${DISPLAY:-}" ]; then
+  echo "spark-autostart: no X display (DISPLAY is not set)" >&2
+  exit 1
+fi
+SOCK="${I3SOCK:-}"
+[ -n "$SOCK" ] || SOCK=$(timeout 5 i3 --get-socketpath 2>/dev/null)
+if [ "$FORCE" = 0 ] && { [ -z "$SOCK" ] || foreign_desktop; }; then
+  echo "spark-autostart: i3 does not run this display (XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-unset}); it is meant for i3's exec_always (--force to run anyway)" >&2
+  exit 1
+fi
+MARKER="$SPARK_RUN/started-$(basename -- "${SOCK:-no-i3}")"
+if [ "$MODE" = idle ]; then   # the reload watcher found no xss-lock
+  spark_running xss-lock && exit 0
+  say "xss-lock was not running; starting it again"
+  step_xss_lock
+  exit 0
+fi
+if [ -z "$MODE" ]; then
+  if [ -e "$MARKER" ]; then MODE=reapply; else MODE=full; fi
+fi
+
+if [ -n "${SPARK_SESSION:-}" ]; then how="Spark i3 session"; else how="plain i3 login"; fi
+say "==== $MODE (i3 socket ${SOCK:-none}, $how)"
+spark_log "$MODE start"
+
+# The idle lock comes before picom: locking must never wait on (or depend on) the compositor.
+if [ "$MODE" = full ]; then
+  prune_markers
+  rm -f "$SPARK_RUN"/picom-*.crashed   # a new login gives each picom another go
+  for step in env display xrdb xsettingsd input wallpaper idle xss_lock picom dunst polybar \
+              polkit ime copyq dex daemons reload_watch welcome; do
+    "step_$step"
+  done
+  : >"$MARKER"
+else
+  for step in xrdb xsettingsd input idle xss_lock wallpaper picom dunst polybar polkit \
+              ime copyq daemons reload_watch; do
+    "step_$step"
+  done
+fi
+say "==== $MODE done in ${SECONDS}s"

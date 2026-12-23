@@ -1,0 +1,62 @@
+config.d: machine-local overrides for the i3 config
+====================================================
+
+The i3 config (../config) ends with
+
+    include ~/.config/i3/config.d/*.conf
+
+so every *.conf file in this directory is read after everything else, in
+alphabetical order (name them 10-keys.conf, 20-look.conf, ... to control it).
+~/.config/i3 is a link to config/i3 in the spark-desktop repo, so this is the
+same directory. Other files here, like this README, are ignored.
+
+Keep your own tweaks here and the main config stays easy to update.
+
+What an override can do
+  - Change any setting. The last value i3 reads wins: gaps, borders, font,
+    focus_follows_mouse, client.* colours, and so on.
+  - Add key bindings, modes, for_window rules and assign rules.
+  - Use the main config's variables: $mod, $alt, $bin, $ws1 ... $ws10.
+
+Refer to workspaces by number ("workspace number 3", "assign [...] → number 3"),
+never by name: with WS_ICONS=on (spark.conf) a workspace's name also carries the
+icons of its apps ("3 <icons>"), so a name-based rule would make a second
+workspace called just "3".
+
+What it cannot do
+  - Rebind a key the main config already uses. i3 reports the second binding
+    as a "Duplicate keybinding" error (the red i3-nagbar) and keeps the first,
+    so change built-in keys in config/i3/config itself.
+  - Remove a binding or a rule: i3 has no "unbind".
+  - Use the theme's $c_* colour variables. i3 does not reliably pass variables
+    from one included file (theme.conf) to the next, so write #rrggbb colours.
+
+Put a "#: Category | Description" comment on the line directly above a new
+binding and it shows up in the Super+/ cheatsheet.
+
+If you change the gaps, also set GAPS_INNER / GAPS_OUTER in spark.conf: zen
+mode and the ultrawide centring restore those values.
+
+Check, then apply:
+
+    i3 -C -c ~/.config/i3/config    # prints nothing when everything is fine
+    Super+Shift+c                   # reload i3
+
+
+Example 1: a key for Chrome, which always opens on workspace 2
+--------------------------------------------------------------
+~/.config/i3/config.d/10-apps.conf
+
+    #: Essentials | Open Chrome | browser web
+    bindsym $mod+Shift+b exec --no-startup-id google-chrome
+    assign [class="^Google-chrome$"] → number $ws2
+
+
+Example 2: focus follows the mouse, and a thicker coral focus border
+--------------------------------------------------------------------
+~/.config/i3/config.d/20-look.conf
+
+    focus_follows_mouse yes
+    default_border pixel 3
+    # class          border  backgr. text    indicator child_border
+    client.focused   #f7768e #f7768e #16161e #7dcfff   #f7768e

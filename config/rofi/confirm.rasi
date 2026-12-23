@@ -1,0 +1,63 @@
+/* confirm.rasi: the compact "Are you sure?" row of bin/spark-power (before log out,
+ * reboot and power off), on top of spark.rasi. Two buttons, "No, cancel" first and
+ * preselected. Prefix matching runs on the labels: y leaves only Yes, n only No, and
+ * Enter is still needed. The glyphs come as rofi markup icons (spark-power colours the
+ * Yes glyph @urgent). The header names the action; the message says what it means.
+ */
+
+@import "spark.rasi"
+
+window {
+    width: 560px;
+}
+
+mainbox {
+    children: [ inputbar, message, listview ];
+}
+
+inputbar {
+    children: [ textbox-prompt-icon, prompt, entry ];
+}
+
+textbox-prompt-icon {
+    text-color: @warn;   /* spark-power puts the action's glyph here */
+}
+
+prompt {
+    font:       "JetBrainsMono Nerd Font,Noto Sans CJK JP Bold 12";
+    text-color: @fg;
+}
+
+entry {
+    placeholder:      "y ⏎ confirms";
+    horizontal-align: 1;
+}
+
+message {
+    padding: 10px 16px;
+}
+
+/* ---- the two buttons ---------------------------------------------------------------- */
+
+listview {
+    columns:       2;
+    lines:         1;
+    spacing:       12px;
+    fixed-columns: true;
+    fixed-height:  false;
+}
+
+element {
+    padding:       12px 18px;
+    spacing:       10px;
+    border-radius: 12px;
+}
+
+element normal.normal,
+element alternate.normal {
+    background-color: @bg-alt;
+}
+
+element-icon {
+    size: 22px;
+}

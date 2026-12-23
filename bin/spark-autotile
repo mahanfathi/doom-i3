@@ -1,0 +1,479 @@
+#!/usr/bin/python3
+"""spark-autotile: autotiling and ultrawide centring for i3 (one daemon per session).
+
+usage:
+  spark-autotile                  run the daemon (spark-autostart starts it; extra copies exit at once)
+  spark-autotile --toggle-center  flip ultrawide centring on/off and tell the running daemon
+  spark-autotile -h | --help      show this help
+
+Autotiling: when a tiled window gains focus and its parent is not tabbed or stacked, the
+next split follows the window's shape: `split v` if it is taller than wide, else `split h`.
+A split chosen by hand (Super+v, Super+s, Super+e send the tick `spark:split`) is kept
+until a window opens next to that window.
+
+Ultrawide centring: on an output with aspect >= 2.0, a workspace holding exactly one tiled,
+non-fullscreen window gets `gaps horizontal current set PX`, where
+PX = max(GAPS_OUTER, round(output_width * (1 - CENTER_SINGLE) / 2)); otherwise the gaps go back
+to GAPS_OUTER. Only the focused workspace's horizontal gaps are ever touched, and a workspace
+whose horizontal gaps were changed by hand (gaps mode, zen) is left alone until they are reset.
+
+State: $SPARK_STATE/center holds "off" when centring is disabled (CENTER_SINGLE=0 also disables
+it). The daemon re-reads spark.conf when it changes and re-checks on the tick `spark:center`.
+
+Frame hint: every window gets _NET_FRAME_EXTENTS = i3's border width on all four sides, so
+picom knows the frame (with rounded corners it draws the focus ring along the curve
+instead of cutting it off; windows are square now, so that only matters if a radius
+comes back).
+"""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import subprocess
+import sys
+import time
+
+SPARK = os.environ.get("SPARK_HOME") or os.path.expanduser("~/spark-desktop")
+sys.path.insert(0, os.path.join(SPARK, "lib"))
+import sparklib  # noqa: E402
+
+NAME = "spark-autotile"
+TICK = "spark:center"
+SPLIT_TICK = "spark:split"                # the focused window's split was chosen by hand
+CENTER_FILE = sparklib.STATE / "center"   # "off" = centring disabled (survives logout)
+ZEN_FILE = sparklib.RUN / "zen"           # written by spark-zen
+LOCK_FILE = sparklib.RUN / f"{NAME}.lock"
+MIN_ASPECT = 2.0                          # 21:9 and wider (3440x1440 is 2.39, 2560x1440 is 1.78)
+GIVE_UP_AFTER = 60.0                      # seconds without any i3 before the daemon exits
+
+
+# --- small helpers -------------------------------------------------------------------
+
+def center_enabled() -> bool:
+    try:
+        return CENTER_FILE.read_text().strip().lower() != "off"
+    except OSError:
+        return True
+
+
+def zen_on() -> bool:
+    try:
+        return ZEN_FILE.read_text().strip() == "on"
+    except OSError:
+        return False
+
+
+def _num(raw: str | None, default: float, lo: float, hi: float) -> float:
+    try:
+        return min(hi, max(lo, float(raw)))
+    except (TypeError, ValueError):
+        return default
+
+
+class Settings:
+    """CENTER_SINGLE / GAPS_OUTER from spark.conf, re-read only when the file changes."""
+
+    def __init__(self) -> None:
+        self._stamp: int | None = -1
+        self.center = 0.62
+        self.gaps_outer = 6
+
+    def refresh(self, force: bool = False) -> None:
+        try:
+            stamp: int | None = (sparklib.SPARK / "spark.conf").stat().st_mtime_ns
+        except OSError:
+            stamp = None
+        if stamp == self._stamp and not force:
+            return
+        self._stamp = stamp
+        conf = sparklib.load_conf()
+        self.center = _num(conf.get("CENTER_SINGLE"), 0.0, 0.0, 1.0)
+        self.gaps_outer = int(_num(conf.get("GAPS_OUTER"), 6, 0, 10_000))
+
+
+def tiling_cons(ws) -> list:
+    """Every container in the workspace's tiling tree (floating windows excluded)."""
+    out, stack = [], list(ws.nodes)
+    while stack:
+        con = stack.pop()
+        out.append(con)
+        stack.extend(con.nodes)
+    return out
+
+
+def ancestor(con, kind: str):
+    while con is not None and con.type != kind:
+        con = con.parent
+    return con
+
+
+def is_floating(con) -> bool:
+    return (con.floating or "").endswith("_on") or (con.parent is not None and con.parent.type == "floating_con")
+
+
+def ws_key(ws):
+    """What a workspace is remembered by: its number, which survives renames (spark-wsnames
+    adds app icons to the name as windows come and go), else its name."""
+    num = getattr(ws, "num", None)
+    return num if isinstance(num, int) and num >= 0 else getattr(ws, "name", None)
+
+
+# --- frame hint for picom -------------------------------------------------------------
+# i3 draws a window's 2 px border inside its frame but never sets _NET_FRAME_EXTENTS, so
+# picom v13 cannot tell border from content: rounded corners would cut the border off at
+# every corner. With the extents published, picom's glx backend draws the border along a
+# rounded corner in the border's own colour (it samples the left edge). Windows are square
+# today (templates/picom.conf), so this is insurance should a corner-radius come back. The
+# value is true (i3 really draws that frame), so toolkits that read it get exact insets.
+# One X connection for the daemon's whole life; X errors (a window that closed before
+# the property landed) arrive asynchronously and are caught, never printed.
+class FrameHint:
+    def __init__(self) -> None:
+        self.display = None
+        try:
+            import Xlib.display
+            import Xlib.error
+            import Xlib.Xatom
+            self.display = Xlib.display.Display()
+            self.atom = self.display.intern_atom("_NET_FRAME_EXTENTS")
+            self.cardinal = Xlib.Xatom.CARDINAL
+            self.catch = Xlib.error.CatchError()
+        except Exception:  # noqa: BLE001  (no X, no python3-xlib: nothing to do)
+            self.display = None
+
+    def set(self, con) -> None:
+        wid, px = getattr(con, "window", None), getattr(con, "current_border_width", None)
+        if self.display is None or not wid or not isinstance(px, int) or px < 0:
+            return
+        try:
+            win = self.display.create_resource_object("window", wid)
+            win.change_property(self.atom, self.cardinal, 32, [px] * 4, onerror=self.catch)
+            self.display.flush()
+        except Exception:  # noqa: BLE001  (the window may be gone already)
+            pass
+
+    def all(self, tree) -> None:
+        for con in tree.descendants():
+            if getattr(con, "window", None):
+                self.set(con)
+
+
+# --- the daemon ----------------------------------------------------------------------
+
+class Autotile:
+    def __init__(self, i3, settings: Settings, owned: dict[object, tuple[int, int]],
+                 frames: FrameHint) -> None:
+        self.i3 = i3
+        self.settings = settings
+        # workspace (ws_key: its number) -> the (left, right) gap deltas our last command left
+        # there. If i3 reports something else later, somebody else changed them and we back off.
+        self.owned = owned
+        # windows (con ids) whose split the user chose (Super+v/s/e): left alone until a
+        # window opens beside them, like vim's :split waiting for the next buffer
+        self.pinned: set[int] = set()
+        self.exit_requested = False
+        self._last_error = ("", 0.0)
+        self.frames = frames
+
+    # Event handlers never raise: one odd event must not take the whole daemon down.
+    def guard(self, fn, *args) -> None:
+        try:
+            fn(*args)
+        except Exception as exc:  # noqa: BLE001
+            msg = f"{fn.__name__}: {type(exc).__name__}: {exc}"
+            last, when = self._last_error
+            if msg != last or time.monotonic() - when > 60:   # log each distinct error once a minute
+                sparklib.log(msg)
+                self._last_error = (msg, time.monotonic())
+
+    def subscribe(self) -> None:
+        from i3ipc import Event
+        on = self.i3.on
+        on(Event.WINDOW_FOCUS, lambda _c, e: self.guard(self.on_focus, e))
+        on(Event.WINDOW_NEW, lambda _c, e: self.guard(self.on_new, e))
+        on(Event.WINDOW_NEW, lambda _c, e: self.guard(self.frames.set, e.container))
+        on(Event.WINDOW_CLOSE, lambda _c, e: self.guard(self.on_close, e))
+        for ev in (Event.WINDOW_MOVE, Event.WINDOW_FLOATING,
+                   Event.WINDOW_FULLSCREEN_MODE, Event.WORKSPACE_FOCUS, Event.WORKSPACE_INIT,
+                   Event.WORKSPACE_MOVE, Event.WORKSPACE_RELOAD, Event.OUTPUT):
+            on(ev, lambda _c, _e: self.guard(self.center))
+        on(Event.WORKSPACE_EMPTY, lambda _c, e: self.owned.pop(ws_key(e.current), None))
+        on(Event.TICK, lambda _c, e: self.guard(self.on_tick, e))
+        on(Event.SHUTDOWN_EXIT, lambda _c, _e: setattr(self, "exit_requested", True))
+
+    def on_tick(self, event) -> None:
+        if event.payload == TICK:
+            self.settings.refresh(force=True)
+            self.center()
+        elif event.payload == SPLIT_TICK:
+            focused = self.i3.get_tree().find_focused()
+            if focused is not None and focused.window is not None:
+                self.pinned.add(focused.id)
+
+    def on_new(self, event) -> None:
+        tree = self.i3.get_tree()
+        if self.pinned:
+            # The new window opened beside a pinned one: that split has done its job.
+            con = tree.find_by_id(event.container.id)
+            if con is not None and con.parent is not None:
+                self.pinned.difference_update(c.id for c in con.parent.nodes)
+        self.center(tree)
+
+    def on_close(self, event) -> None:
+        self.pinned.discard(event.container.id)
+        self.center()
+
+    def on_focus(self, event) -> None:
+        tree = self.i3.get_tree()
+        con = tree.find_by_id(event.container.id)
+        if con is not None and con.focused and con.id not in self.pinned:
+            self.autotile(con)
+        self.center(tree)
+
+    # Autotiling ---------------------------------------------------------------------
+    def autotile(self, con) -> None:
+        if con.type != "con" or con.window is None or con.fullscreen_mode or is_floating(con):
+            return
+        parent = con.parent
+        if parent is None or parent.layout in ("tabbed", "stacked"):
+            return
+        ws = con.workspace()
+        if ws is None or ws.name.startswith("__"):
+            return
+        want = "splitv" if con.rect.height > con.rect.width else "splith"
+        # Already splitting that way: issuing it again would only nest another container.
+        if parent.layout != want:
+            self.i3.command(f'[con_id="{con.id}"] split {want[-1]}')
+
+    # Ultrawide centring -------------------------------------------------------------
+    def center(self, tree=None) -> None:
+        tree = tree or self.i3.get_tree()
+        focused = tree.find_focused()
+        ws = focused.workspace() if focused is not None else None
+        if ws is None or not ws.name or ws.name.startswith("__"):
+            return
+        content, output = ws.parent, ancestor(ws, "output")
+        if content is None or output is None or output.rect.height <= 0:
+            return
+        s = self.settings
+        s.refresh()
+
+        # i3 insets the workspace rect by its effective outer gaps; ws.gaps holds only this
+        # workspace's delta on top of the global value.
+        eff = (ws.rect.x - content.rect.x,
+               content.rect.x + content.rect.width - ws.rect.x - ws.rect.width)
+        delta = (ws.gaps.left or 0, ws.gaps.right or 0) if ws.gaps else (0, 0)
+        if zen_on() and eff == (0, 0):
+            return                                  # zen: no gaps at all, nothing to centre
+
+        target = max(s.gaps_outer, round(output.rect.width * (1 - s.center) / 2))
+        key = ws_key(ws)
+        mine = self.owned.get(key)
+        if mine is not None and mine != delta:
+            del self.owned[key]                     # changed behind our back (by hand, or a reload)
+            mine = None
+        untouched = delta == (0, 0)
+        # After a daemon restart we have no memory: a symmetric delta matching what centring
+        # would set counts as ours.
+        ours = mine is not None or (not untouched and delta[0] == delta[1] == target - s.gaps_outer)
+
+        cons = tiling_cons(ws)
+        leaves = [c for c in cons if not c.nodes]
+        want = (s.center > 0 and center_enabled()
+                and output.rect.width / output.rect.height >= MIN_ASPECT
+                and len(leaves) == 1 and not any(c.fullscreen_mode for c in cons))
+
+        if want:
+            if (untouched or ours) and eff != (target, target):
+                self.set_horizontal(key, target)
+        elif ours:
+            self.set_horizontal(key, s.gaps_outer)
+
+    def set_horizontal(self, key, px: int) -> None:
+        reply = self.i3.command(f"gaps horizontal current set {px}")
+        if not reply or not reply[0].success:
+            return
+        # Remember exactly what i3 now stores, so a later hand-made change is recognisable.
+        for ws in self.i3.get_tree().workspaces():
+            if ws_key(ws) == key:
+                delta = (ws.gaps.left or 0, ws.gaps.right or 0) if ws.gaps else (0, 0)
+                if delta == (0, 0):
+                    self.owned.pop(key, None)       # back to the global default: nothing to own
+                else:
+                    self.owned[key] = delta
+                break
+
+
+# --- connection handling -------------------------------------------------------------
+
+# i3ipc's Connection with a reader that cannot spin when i3 closes the socket mid-message
+make_connection_class = sparklib.make_connection_class
+
+
+def find_socket() -> str | None:
+    """IPC socket of the i3 that owns this X display; $I3SOCK as a fallback."""
+    if os.environ.get("DISPLAY"):
+        try:
+            res = subprocess.run(["i3", "--get-socketpath"], capture_output=True, text=True, timeout=3)
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return os.environ.get("I3SOCK") or None
+
+
+def x_alive() -> bool:
+    """False once the X server is gone, i.e. the session has ended."""
+    if not os.environ.get("DISPLAY"):
+        return True                                 # unknown: rely on GIVE_UP_AFTER
+    try:
+        import Xlib.display
+        Xlib.display.Display().close()
+        return True
+    except Exception:  # noqa: BLE001  (python-xlib raises several unrelated types)
+        return False
+
+
+def acquire_lock() -> int | None:
+    fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}\n".encode())
+    return fd                                        # held (open) for the life of the daemon
+
+
+def daemon_running() -> bool:
+    try:
+        fd = os.open(LOCK_FILE, os.O_RDONLY | os.O_CREAT, 0o644)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def missing_i3ipc() -> int:
+    print(f"{NAME}: python3-i3ipc is not installed (sudo apt install python3-i3ipc)", file=sys.stderr)
+    sparklib.log("python3-i3ipc missing; autotiling disabled")
+    marker = sparklib.RUN / f"{NAME}.no-i3ipc"
+    if not marker.exists():                         # notify once per boot, not on every i3 reload
+        try:
+            marker.touch()
+        except OSError:
+            pass
+        sparklib.notify("Autotiling is off", "python3-i3ipc is not installed (sudo apt install python3-i3ipc).",
+                        icon="dialog-warning")
+    return 1
+
+
+def run_daemon() -> int:
+    try:
+        connection_class = make_connection_class()
+    except ImportError:
+        return missing_i3ipc()
+    try:
+        lock = acquire_lock()
+    except OSError as exc:
+        print(f"{NAME}: cannot create {LOCK_FILE}: {exc}", file=sys.stderr)
+        return 1
+    if lock is None:
+        return 0                                    # already running
+
+    settings, owned, frames = Settings(), {}, FrameHint()
+    delay, down_since, connected_before = 0.25, None, False
+    while True:
+        path = find_socket()
+        try:
+            if not path:
+                raise ConnectionError("no i3 IPC socket found")
+            i3 = connection_class(socket_path=path, auto_reconnect=False)
+        except Exception as exc:  # noqa: BLE001
+            now = time.monotonic()
+            down_since = down_since or now
+            if not x_alive():
+                sparklib.log("X display is gone; exiting")
+                return 0
+            if now - down_since > GIVE_UP_AFTER:
+                sparklib.log(f"i3 unreachable for {GIVE_UP_AFTER:.0f} s ({exc}); exiting")
+                return 1
+            time.sleep(delay)
+            delay = min(delay * 2, 5.0)             # back off: 0.25, 0.5, 1, 2, 4, 5, 5 ...
+            continue
+
+        sparklib.log(f"{'reconnected' if connected_before else 'connected'} to i3 ({path})")
+        connected_before, down_since, delay = True, None, 0.25
+        daemon = Autotile(i3, settings, owned, frames)
+        try:
+            daemon.subscribe()
+            daemon.guard(daemon.center)             # catch up with whatever changed meanwhile
+            daemon.guard(daemon.frames.all, i3.get_tree())   # windows from before (re)connecting
+            i3.main()                               # returns when i3 closes the socket
+        except Exception as exc:  # noqa: BLE001
+            sparklib.log(f"event loop stopped: {type(exc).__name__}: {exc}")
+        finally:
+            i3.close()
+        if daemon.exit_requested:
+            sparklib.log("i3 exited; stopping")
+            return 0
+        time.sleep(0.2)                             # i3 is restarting: give it a moment
+
+
+def toggle_center() -> int:
+    enable = not center_enabled()
+    try:
+        sparklib.atomic_write(CENTER_FILE, ("on" if enable else "off") + "\n")
+    except OSError as exc:
+        print(f"{NAME}: cannot write {CENTER_FILE}: {exc}", file=sys.stderr)
+        return 1
+    if sparklib.have("i3-msg"):
+        try:
+            sparklib.run(["i3-msg", "-t", "send_tick", TICK], timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if not daemon_running():                        # make the toggle work even if the daemon died
+        try:
+            subprocess.Popen([os.path.realpath(__file__)], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            pass
+    settings = Settings()
+    settings.refresh()
+    if not enable:
+        body = "A lone window uses the full width again."
+    elif settings.center <= 0:
+        body = "CENTER_SINGLE is 0 in spark.conf, so nothing will be centred."
+    else:
+        body = f"A lone window on an ultrawide monitor spans {settings.center:.0%} of the width."
+    sparklib.notify(f"Ultrawide centring {'on' if enable else 'off'}", body, urgency="low",
+                    icon="view-restore", timeout_ms=2500)
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if argv == ["--toggle-center"]:
+        return toggle_center()
+    if argv:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    try:
+        return run_daemon()
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

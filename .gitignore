@@ -1,0 +1,35 @@
+# spark-desktop: files that are generated, machine-local, or user data.
+
+# backups of the configs install.sh replaced (user data: never commit or delete)
+/backups/
+
+# rendered by `bin/spark-theme render` (templates/ are the sources)
+/config/i3/theme.conf
+/config/polybar/colors.ini
+/config/rofi/colors.rasi
+/config/alacritty/theme.toml
+/config/dunst/
+/config/zathura/theme
+/config/btop/themes/
+/config/xresources/colors
+/config/picom/picom.conf
+/config/xsettingsd/xsettingsd.conf
+/config/cava/config
+/config/vim/colors/spark.vim
+/config/tmux/spark-theme.conf
+
+# machine-local i3 overrides (config.d/README stays tracked)
+/config/i3/config.d/*.conf
+
+# a word list from a vim that predates the vimrc's 'spellfile' (zg now writes to
+# ~/.local/state/vim/spell)
+/config/vim/spell/
+
+# generated wallpapers and caches
+/wallpapers/*.png
+__pycache__/
+
+# vendored binaries are built by vendor/build.sh (Docker), not committed
+/vendor/bin/picom
+/vendor/bin/i3lock-color
+/vendor/bin/VERSIONS

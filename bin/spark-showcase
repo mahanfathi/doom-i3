@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# spark-showcase: lay out a screenshot-worthy workspace (a "rice" shot): spark-fetch,
+# btop, cava and vim (or the cheatsheet) tiled on the first empty workspace.
+SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
+# shellcheck source=../lib/spark.sh
+. "$SPARK/lib/spark.sh"
+set -u -o pipefail
+
+usage() {
+  cat <<'EOF'
+usage: spark-showcase [open|rebuild|close] [--workspace N] [--notify]
+
+  open            (default) build the showcase on the first empty workspace (1-10);
+                  if one is already up, go to it instead
+  rebuild         close the showcase and build it again
+  close           close the showcase windows
+  --workspace N   use workspace N (it must be empty)
+  --notify        post a sample notification once the layout is up (for the shot)
+
+The layout: spark-fetch (q closes it) and cava on the left, vim with the i3 config (or
+the cheatsheet when vim is missing) in the middle, btop on the right. On a 16:9 screen
+the four panes form a 2x2 grid. Apps that are not installed are left out; cava only
+moves when something is playing. Take the shot with PrtSc.
+EOF
+}
+
+PREFIX=spark-showcase
+
+die() {  # die MESSAGE → one notification and a non-zero exit
+  spark_notify -i dialog-warning "Showcase" "$1"
+  echo "spark-showcase: $1" >&2
+  exit 1
+}
+
+tree() { i3-msg -t get_tree 2>/dev/null; }
+
+# i3 draws each placeholder of an appended layout as a window of its own, so a placeholder
+# is told apart by its swallow criteria (they are emptied once the real window arrives).
+showcase_ids() {  # → con ids of the showcase windows (and of their unfilled placeholders)
+  tree | jq -r --arg p "$PREFIX-" '
+    .. | objects
+    | select((.window_properties?.instance? // "" | startswith($p))
+             or ((.swallows? // []) | any(.instance? // "" | startswith("^" + $p))))
+    | .id'
+}
+
+placeholder_ids() {  # → con ids of showcase placeholders still waiting for their window
+  tree | jq -r --arg p "^$PREFIX-" '
+    .. | objects | select((.swallows? // []) | any(.instance? // "" | startswith($p))) | .id'
+}
+
+showcase_workspace() {  # → number of the workspace that holds the showcase, if any
+  tree | jq -r --arg p "$PREFIX-" '
+    [.. | objects | select(.type? == "workspace")
+     | select([.. | objects | .window_properties?.instance? // "" | startswith($p)] | any)
+     | .num][0] // empty'
+}
+
+busy_workspaces() {  # → " N M ... " numbers of the workspaces that hold windows
+  printf ' %s \n' "$(tree | jq -r '
+    [.. | objects | select(.type? == "workspace" and .num? > 0)
+     | select([.. | objects | select(.window? != null)] | length > 0) | .num] | map(tostring) | join(" ")')"
+}
+
+free_workspace() {  # → lowest workspace number 1-10 without windows (focused one included)
+  local busy n
+  busy=$(busy_workspaces)
+  for n in 1 2 3 4 5 6 7 8 9 10; do
+    [[ "$busy" == *" $n "* ]] || { echo "$n"; return 0; }
+  done
+  return 1
+}
+
+close_showcase() {
+  local id
+  for id in $(showcase_ids); do
+    i3-msg "[con_id=$id] kill" >/dev/null 2>&1
+  done
+}
+
+leaf() {  # leaf PERCENT NAME → a placeholder that swallows instance spark-showcase-NAME
+  printf '{"type":"con","percent":%s,"border":"pixel","current_border_width":2,"swallows":[{"instance":"^%s-%s$"}]}' \
+    "$1" "$PREFIX" "$2"
+}
+
+column() {  # column PERCENT "P1 NAME1" "P2 NAME2" ... → a vertical split of leaves
+  local pct="$1" first=1 item
+  shift
+  if [ $# -eq 1 ]; then leaf "$pct" "${1#* }"; return; fi
+  printf '{"layout":"splitv","percent":%s,"nodes":[' "$pct"
+  for item in "$@"; do
+    [ "$first" = 1 ] || printf ','
+    first=0
+    leaf "${item%% *}" "${item#* }"
+  done
+  printf ']}'
+}
+
+term() {  # term NAME TITLE CMD... → a terminal whose instance/class is spark-showcase-NAME
+  local name="$PREFIX-$1" title="$2"
+  shift 2
+  # 9>&-: the terminals must not inherit spark_single_instance's lock, or every later
+  # spark-showcase (close, rebuild) would find it held and quietly do nothing.
+  setsid -f "${TERMINAL_CMD:-alacritty}" --class "$name,$name" --title "$title" -e "$@" \
+    >/dev/null 2>&1 </dev/null 9>&-
+}
+
+build() {
+  local ws="$1" notify="$2" rect w h wide editor="" monitor="" cols=() json
+  local layout="${SPARK_RUN:-/tmp}/showcase-layout.json"
+  have "${TERMINAL_CMD:-alacritty}" || die "${TERMINAL_CMD:-alacritty} is not installed."
+
+  if have vim; then editor=vim; elif have nvim; then editor=nvim; fi
+  if have btop; then monitor=btop; elif have htop; then monitor=htop; fi
+  rect=$(i3-msg -t get_workspaces 2>/dev/null | jq -r '.[] | select(.focused) | "\(.rect.width) \(.rect.height)"')
+  read -r w h <<<"${rect:-1920 1080}"
+  wide=0
+  [ "${h:-0}" -gt 0 ] && [ $((w * 10 / h)) -ge 20 ] && wide=1
+
+  # left: the fetch over cava; then the editor (or the cheatsheet) and the monitor
+  local left=("0.60 fetch")
+  have cava && left+=("0.40 cava")
+  [ ${#left[@]} -eq 1 ] && left=("1 fetch")
+  if [ "$wide" = 1 ] && [ -n "$monitor" ]; then
+    cols+=("$(column 0.31 "${left[@]}")" "$(leaf 0.40 editor)" "$(leaf 0.29 monitor)")
+  elif [ "$wide" = 1 ]; then
+    cols+=("$(column 0.42 "${left[@]}")" "$(leaf 0.58 editor)")
+  else
+    cols+=("$(column 0.5 "${left[@]}")")
+    if [ -n "$monitor" ]; then
+      cols+=("$(column 0.5 "0.55 monitor" "0.45 editor")")
+    else
+      cols+=("$(leaf 0.5 editor)")
+    fi
+  fi
+  json=$(IFS=,; printf '{"layout":"splith","percent":1,"nodes":[%s]}' "${cols[*]}")
+  printf '%s\n' "$json" >"$layout" || die "cannot write $layout"
+
+  # --no-auto-back-and-forth: with workspace_auto_back_and_forth on, naming the current
+  # workspace would otherwise jump back to the previous one.
+  if ! i3-msg "workspace --no-auto-back-and-forth number $ws; append_layout \"$layout\"" >/dev/null 2>&1; then
+    die "i3 refused the layout (see $layout)."
+  fi
+
+  term fetch "spark-fetch" "$SPARK/bin/spark-fetch" --hold
+  have cava && term cava "cava" cava
+  [ -n "$monitor" ] && term monitor "$monitor" "$monitor"
+  if [ -n "$editor" ]; then
+    # read-only, line numbers like a vim user's, opened at the key bindings; search()
+    # moves there without setting the search pattern, so hlsearch (config/vim/vimrc)
+    # leaves no highlight behind
+    term editor "i3 config" "$editor" -R -c 'set number relativenumber cursorline' \
+      -c 'silent! call search("^# ── 5\\.")' -c 'normal! zt' "$SPARK/config/i3/config"
+  elif have less; then
+    # shellcheck disable=SC2016  # $1 is expanded by the inner bash
+    term editor "cheatsheet" bash -c '"$1" --print i3 | less -S' spark-keys "$SPARK/bin/spark-keys"
+  else
+    # shellcheck disable=SC2016  # $1 is expanded by the inner bash
+    term editor "cheatsheet" bash -c '"$1" --print i3; read -rsn1' spark-keys "$SPARK/bin/spark-keys"
+  fi
+
+  # Wait (up to 10 s) for every window to fill its place; close placeholders left empty.
+  local tries=100 id
+  while [ "$tries" -gt 0 ] && [ -n "$(placeholder_ids)" ]; do
+    sleep 0.1
+    tries=$((tries - 1))
+  done
+  for id in $(placeholder_ids); do
+    i3-msg "[con_id=$id] kill" >/dev/null 2>&1
+  done
+  i3-msg "[instance=\"^$PREFIX-editor$\"] focus" >/dev/null 2>&1
+
+  if [ "$notify" = 1 ]; then
+    spark_theme_load "$THEME" >/dev/null 2>&1 || true
+    spark_notify -i preferences-desktop-theme "spark-desktop · ${T_name:-$THEME}" \
+      "i3 · polybar · picom · rofi · dunst"
+  fi
+}
+
+main() {
+  local action=open ws="" notify=0 at
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help|help) usage; return 0 ;;
+      open|rebuild|close) action="$1" ;;
+      --workspace) ws="${2:-}"; shift ;;
+      --workspace=*) ws="${1#*=}" ;;
+      --notify) notify=1 ;;
+      *) usage >&2; return 2 ;;
+    esac
+    shift
+  done
+  if [ -n "$ws" ] && ! [[ "$ws" =~ ^([1-9]|10)$ ]]; then
+    echo "spark-showcase: --workspace takes 1-10" >&2
+    return 2
+  fi
+  have i3-msg || die "i3-msg is not installed (this needs an i3 session)."
+  have jq || die "jq is not installed (sudo apt install jq)."
+  i3-msg -t get_version >/dev/null 2>&1 || die "no i3 session to talk to."
+  spark_single_instance showcase
+
+  case "$action" in
+    close) close_showcase; return 0 ;;
+    rebuild)
+      at=$(showcase_workspace)
+      close_showcase
+      for _ in $(seq 30); do   # let the terminals go, then reuse their workspace
+        [ -z "$(showcase_ids)" ] && break
+        sleep 0.1
+      done
+      if [ -z "$ws" ] && [ -n "$at" ] && [[ "$(busy_workspaces)" != *" $at "* ]]; then ws=$at; fi ;;
+    open)
+      at=$(showcase_workspace)
+      if [ -n "$at" ]; then
+        i3-msg "workspace --no-auto-back-and-forth number $at" >/dev/null 2>&1
+        echo "spark-showcase: already up on workspace $at (use 'rebuild' to start over)"
+        return 0
+      fi ;;
+  esac
+  if [ -z "$ws" ]; then
+    ws=$(free_workspace) || die "every workspace (1-10) has windows; close some first."
+  elif [[ "$(busy_workspaces)" == *" $ws "* ]]; then
+    die "workspace $ws has windows; pick an empty one."
+  fi
+  build "$ws" "$notify"
+}
+
+main "$@"

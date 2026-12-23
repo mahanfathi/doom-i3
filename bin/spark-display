@@ -1,0 +1,563 @@
+#!/usr/bin/python3
+"""spark-display: lay out the monitors (preferred modes, left to right).
+
+usage:
+  spark-display [auto] [--quiet] [--no-hooks] [--dry-run] [--force]
+  spark-display status
+  spark-display -h | --help
+
+auto    If DISPLAY_CMD is set in spark.conf, run it. Otherwise give every connected
+        output its preferred mode (the '+' in `xrandr --query`) and place them left to
+        right, top-aligned, keeping the current order (a newly connected monitor goes on
+        the right). The primary stays primary while it is connected, else the largest
+        monitor becomes primary. Disconnected outputs that still hold a mode are switched
+        off. xrandr runs once, and only when the layout differs from the current one;
+        then polybar is relaunched and the wallpaper re-set. With no monitor connected at
+        all (one asleep and unplugged-looking, say) nothing is touched.
+status  Print the outputs, the planned layout and the xrandr command; applies nothing.
+
+options:
+  --quiet     no desktop notification (spark-hotplug and spark-autostart use this)
+  --no-hooks  do not relaunch polybar or re-set the wallpaper afterwards
+  --dry-run   print the xrandr command instead of running it
+  --force     apply even when i3 does not run this display (e.g. GNOME runs it)
+
+SPARK_XRANDR_FIXTURE=FILE parses FILE instead of running `xrandr --query` (tests);
+nothing is ever applied then.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+
+SPARK = os.environ.get("SPARK_HOME") or os.path.expanduser("~/spark-desktop")
+sys.path.insert(0, os.path.join(SPARK, "lib"))
+import sparklib  # noqa: E402
+
+# "USB-C-2 connected primary 3440x1440+0+0 left X axis (normal left ...) 800mm x 335mm"
+OUTPUT_RE = re.compile(
+    r"^(?P<name>\S+) (?P<status>connected|disconnected|unknown connection)"
+    r"(?P<primary> primary)?"
+    r"(?: (?P<w>\d+)x(?P<h>\d+)\+(?P<x>-?\d+)\+(?P<y>-?\d+))?"
+    r"(?P<rest>.*)$")
+# xrandr prints each rate as " %6.2f" + ('*' or ' ') + ('+' or ' '), so a preferred
+# rate that is not current reads "60.00 +": the '+' may follow a space.
+RATE_RE = re.compile(r"(\d+\.\d+)(\*)?( ?\+)?")
+SIZE_RE = re.compile(r"(\d+)x(\d+)")
+# After the geometry xrandr prints the rotation unless it is normal, then the reflection if
+# any. Only these exact words count: Xvfb, for one, goes straight on to "0mm x 0mm".
+ORIENT_RE = re.compile(r"^ (?P<rot>normal|left|right|inverted)?(?: ?(?P<refl>X and Y axis|X axis|Y axis))?(?=\s|\(|$)")
+
+
+@dataclass
+class Mode:
+    name: str
+    rate: str  # as xrandr prints it ("59.97"); "" if it showed none
+    current: bool = False
+    preferred: bool = False
+
+    @property
+    def size(self) -> tuple[int, int] | None:
+        m = SIZE_RE.match(self.name)
+        return (int(m.group(1)), int(m.group(2))) if m else None
+
+    @property
+    def has_rate(self) -> bool:
+        try:
+            return float(self.rate) > 0  # Xvfb reports 0.00
+        except ValueError:
+            return False
+
+    def label(self) -> str:
+        return f"{self.name}@{self.rate}" if self.has_rate else self.name
+
+
+@dataclass
+class Output:
+    name: str
+    status: str
+    primary: bool = False
+    geom: tuple[int, int, int, int] | None = None  # w, h, x, y while it drives a CRTC
+    rotation: str = "normal"
+    reflect: str = ""
+    modes: list[Mode] = field(default_factory=list)
+
+    @property
+    def connected(self) -> bool:
+        return self.status == "connected"
+
+    @property
+    def active(self) -> bool:
+        return self.geom is not None
+
+    @property
+    def current(self) -> Mode | None:
+        return next((m for m in self.modes if m.current), None)
+
+    @property
+    def preferred(self) -> Mode | None:
+        # EDID-less outputs have no '+': fall back to the first (largest) mode, as xrandr --auto does
+        return next((m for m in self.modes if m.preferred), self.modes[0] if self.modes else None)
+
+    def where(self) -> str:
+        if not self.geom:
+            return "off"
+        w, h, x, y = self.geom
+        cur = self.current
+        text = f"{cur.label() if cur else f'{w}x{h}'} +{x}+{y}"
+        if self.rotation != "normal" or self.reflect:
+            text += " " + " ".join(p for p in (self.rotation, self.reflect) if p and p != "normal")
+        return text
+
+
+@dataclass
+class Target:
+    name: str
+    mode: Mode
+    x: int
+    y: int
+    primary: bool
+
+    def where(self) -> str:
+        return f"{self.mode.label()} +{self.x}+{self.y}"
+
+
+@dataclass
+class Plan:
+    targets: list[Target]
+    off: list[str]
+    skipped: list[str]
+    note: str = ""
+
+    def signature(self) -> str:
+        """What polybar and the wallpaper depend on: which monitors are on, where, which is primary."""
+        parts = []
+        for t in self.targets:
+            w, h = t.mode.size or (0, 0)
+            parts.append(f"{t.name}:{w}x{h}+{t.x}+{t.y}{'*' if t.primary else ''}")
+        return " ".join(parts)
+
+
+# --- parsing ---------------------------------------------------------------------------
+def parse(text: str) -> list[Output]:
+    """Outputs and their modes from `xrandr --query` text. Unknown lines are skipped."""
+    outputs: list[Output] = []
+    cur: Output | None = None
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("Screen "):
+            continue
+        if not line[0].isspace():
+            m = OUTPUT_RE.match(line)
+            if not m:
+                cur = None
+                continue
+            geom = None
+            rotation, reflect = "normal", ""
+            if m.group("w"):
+                geom = tuple(int(m.group(k)) for k in ("w", "h", "x", "y"))
+                o = ORIENT_RE.match(m.group("rest"))
+                if o:
+                    rotation, reflect = o.group("rot") or "normal", o.group("refl") or ""
+            cur = Output(name=m.group("name"), status=m.group("status"),
+                         primary=bool(m.group("primary")), geom=geom, rotation=rotation,
+                         reflect=reflect)
+            outputs.append(cur)
+            continue
+        if cur is None:
+            continue
+        tokens = line.split()
+        # Skip the verbose blocks xrandr prints for modes no output lists, e.g. the mode a
+        # disconnected-but-still-on output keeps: "1920x1080 (0x48) 148.500MHz +HSync ..."
+        # plus its "h:" / "v:" lines. Their "+HSync" must not read as "preferred".
+        if tokens[0] in ("h:", "v:") or (len(tokens) > 1 and tokens[1].startswith("(0x")):
+            continue
+        rest = line.strip()[len(tokens[0]):]
+        rates = RATE_RE.findall(rest)
+        if not rates:
+            cur.modes.append(Mode(tokens[0], ""))
+        for rate, star, plus in rates:
+            cur.modes.append(Mode(tokens[0], rate, current=bool(star), preferred=bool(plus)))
+    return outputs
+
+
+# --- planning --------------------------------------------------------------------------
+def make_plan(outputs: list[Output]) -> Plan:
+    usable = [o for o in outputs if o.connected and o.preferred and o.preferred.size]
+    skipped = [o.name for o in outputs if o.connected and o not in usable]
+    if not usable:
+        return Plan([], [], skipped, note="no connected monitor with a usable mode, so the layout is left alone")
+    index = {o.name: i for i, o in enumerate(outputs)}
+    # Keep the order of monitors that are already on; newly connected ones go on the right.
+    lit = sorted((o for o in usable if o.geom), key=lambda o: (o.geom[2], o.geom[3], index[o.name]))
+    order = lit + [o for o in usable if not o.geom]
+
+    def area(o: Output) -> int:
+        w, h = o.preferred.size
+        return w * h
+
+    primary = next((o for o in usable if o.primary), None) or \
+        max(usable, key=lambda o: (area(o), -index[o.name]))  # largest; ties: first listed
+    targets, x = [], 0
+    for o in order:
+        targets.append(Target(o.name, o.preferred, x, 0, o is primary))
+        x += o.preferred.size[0]
+    off = [o.name for o in outputs if o.status == "disconnected" and o.active]
+    return Plan(targets, off, skipped)
+
+
+def changes(outputs: list[Output], plan: Plan, primary: bool = True) -> tuple[list[str], list[str]]:
+    """(what changes, xrandr arguments). Both are empty when the layout already matches.
+
+    Outputs that already match are left out, and a primary-only change sends just
+    --primary, so xrandr never re-sets a CRTC that is already right (no flicker).
+    primary=False ignores the primary flag (for X servers that do not keep it)."""
+    by_name = {o.name: o for o in outputs}
+    notes: list[str] = []
+    args: list[str] = []
+    for t in plan.targets:
+        o = by_name[t.name]
+        cur = o.current
+        mode_ok = bool(o.geom and cur and cur.name == t.mode.name
+                       and (not t.mode.has_rate or cur.rate == t.mode.rate))
+        orient_ok = o.rotation == "normal" and not o.reflect
+        # A geometry that differs from its (rotated) mode size means --scale/--transform is set.
+        scale_ok = True
+        if o.geom and cur and cur.size:
+            w, h = cur.size
+            scale_ok = o.geom[:2] == ((h, w) if o.rotation in ("left", "right") else (w, h))
+        pos_ok = bool(o.geom) and o.geom[2:] == (t.x, t.y)
+        out: list[str] = []
+        what: list[str] = []
+        if not (mode_ok and orient_ok and scale_ok):
+            out += ["--mode", t.mode.name]
+            if t.mode.has_rate:
+                out += ["--rate", t.mode.rate]
+            out += ["--rotate", "normal"]
+            if o.reflect:
+                out += ["--reflect", "normal"]
+            if not scale_ok:
+                out += ["--scale", "1x1"]
+        if out or not pos_ok:
+            out += ["--pos", f"{t.x}x{t.y}"]
+            what.append(f"{o.where()} → {t.where()}")
+        if primary and t.primary and not o.primary:
+            out += ["--primary"]
+            what.append("becomes primary")
+        if out:
+            args += ["--output", t.name, *out]
+            notes.append(f"{t.name}: {', '.join(what)}")
+    for name in plan.off:
+        args += ["--output", name, "--off"]
+        notes.append(f"{name}: disconnected but still on → off")
+    return notes, args
+
+
+# --- running ---------------------------------------------------------------------------
+class Abort(Exception):
+    pass
+
+
+def query() -> str:
+    fixture = os.environ.get("SPARK_XRANDR_FIXTURE")
+    if fixture:
+        try:
+            with open(fixture, encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        except OSError as exc:
+            raise Abort(f"cannot read SPARK_XRANDR_FIXTURE: {exc}") from exc
+    if not sparklib.have("xrandr"):
+        raise Abort("xrandr is not installed (apt install x11-xserver-utils)")
+    if not os.environ.get("DISPLAY"):
+        raise Abort("no X display (DISPLAY is not set)")
+    try:
+        res = sparklib.run(["xrandr", "--query"], timeout=20)
+    except subprocess.TimeoutExpired as exc:
+        raise Abort("xrandr --query timed out") from exc
+    if res.returncode != 0:
+        raise Abort(f"xrandr --query failed: {(res.stderr or res.stdout).strip()}")
+    return res.stdout
+
+
+class Lock:
+    """Serialise runs (a key press and a hotplug event can arrive together)."""
+
+    def __enter__(self):
+        self.fh = open(sparklib.RUN / "display.lock", "w")  # noqa: SIM115 (held until __exit__)
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.monotonic() > deadline:
+                    return self  # better to run than to hang a key binding
+                time.sleep(0.1)
+
+    def __exit__(self, *exc):
+        self.fh.close()
+
+
+def detach(cmd: list[str], log_name: str) -> None:
+    try:
+        log = open(sparklib.STATE / log_name, "a")  # noqa: SIM115 (closed below)
+    except OSError:
+        log = open(os.devnull, "w")  # noqa: SIM115 (an unwritable log must not stop the hook)
+    try:
+        subprocess.run(["setsid", "-f", *cmd], stdin=subprocess.DEVNULL, stdout=log,
+                       stderr=log, check=False, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        sparklib.log(f"could not start {cmd[0]}: {exc}")
+    finally:
+        log.close()
+
+
+def run_hooks() -> None:
+    """New monitors need their own bar and a wallpaper of the right size."""
+    launch = os.path.join(SPARK, "config/polybar/launch.sh")
+    wall = os.path.join(SPARK, "bin/spark-wallpaper")
+    if os.access(launch, os.X_OK):
+        detach([launch], "display-hooks.log")
+    if os.access(wall, os.X_OK):
+        detach([wall, "set"], "display-hooks.log")
+
+
+def hooks_if_needed(sig: str, hooks: bool) -> None:
+    """Run the hooks when the set of lit monitors differs from what they were last run for."""
+    path = sparklib.RUN / "display.sig"
+    try:
+        old = path.read_text()
+    except OSError:
+        old = None
+    if old == sig:
+        return
+    try:
+        path.write_text(sig)
+    except OSError:
+        pass
+    if hooks:
+        run_hooks()
+
+
+def notify_failure(what: str, detail: str) -> None:
+    """Notify once per distinct failure (hotplug may retry the same thing many times)."""
+    path = sparklib.RUN / "display.fail"
+    key = f"{what}\n{detail}"
+    try:
+        if path.read_text() == key:
+            return
+    except OSError:
+        pass
+    try:
+        path.write_text(key)
+    except OSError:
+        pass
+    sparklib.notify("Display layout failed", f"{what}\n{detail}"[:400], urgency="critical",
+                    icon="video-display")
+
+
+def clear_failure() -> None:
+    try:
+        (sparklib.RUN / "display.fail").unlink()
+    except OSError:
+        pass
+
+
+NOPRIMARY = sparklib.RUN / "display.noprimary"
+
+
+def primary_misses() -> int:
+    try:
+        return int(NOPRIMARY.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def keeps_primary() -> bool:
+    """False once this X server ignored --primary twice in a row (Xvfb drops the first
+    one): then a missing primary flag is not worth an xrandr call on every run."""
+    return bool(os.environ.get("SPARK_XRANDR_FIXTURE")) or primary_misses() < 2
+
+
+def check_primary_kept(plan: Plan) -> None:
+    want = next((t.name for t in plan.targets if t.primary), None)
+    try:
+        now = parse(query())
+    except Abort:
+        return
+    try:
+        if want and not any(o.name == want and o.primary for o in now):
+            misses = primary_misses() + 1
+            NOPRIMARY.write_text(f"{misses} {want}")
+            sparklib.log(f"the X server did not keep {want} as primary (miss {misses})")
+        else:
+            NOPRIMARY.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def summary(plan: Plan) -> str:
+    rows = [f"{t.name}  {t.mode.label()}{'  (primary)' if t.primary else ''}" for t in plan.targets]
+    rows += [f"{name}  off" for name in plan.off]
+    return "\n".join(rows)
+
+
+def run_display_cmd(cmd: str, quiet: bool, hooks: bool, dry_run: bool) -> int:
+    if dry_run:
+        print(f"would run DISPLAY_CMD: {cmd}")
+        return 0
+    try:
+        res = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        res = subprocess.CompletedProcess(cmd, 124, "", "timed out after 60 s")
+    if res.returncode != 0:
+        sparklib.log(f"DISPLAY_CMD failed ({res.returncode}): {res.stderr.strip()}")
+        notify_failure("DISPLAY_CMD failed (spark.conf)", (res.stderr or res.stdout).strip())
+        return 1
+    clear_failure()
+    sparklib.log(f"ran DISPLAY_CMD: {cmd}")
+    try:
+        after = make_plan(parse(query()))
+        hooks_if_needed(after.signature(), hooks)
+    except Abort:
+        if hooks:
+            run_hooks()
+    if not quiet:
+        sparklib.notify("Displays", "Applied DISPLAY_CMD from spark.conf.", urgency="low",
+                        icon="video-display")
+    return 0
+
+
+def auto(quiet: bool, hooks: bool, dry_run: bool, force: bool) -> int:
+    fixture = bool(os.environ.get("SPARK_XRANDR_FIXTURE"))
+    # i3's or another desktop's (GNOME's) monitors? The X server says (sparklib.on_i3).
+    if not force and not fixture and not dry_run and not sparklib.on_i3():
+        desk = os.environ.get("XDG_CURRENT_DESKTOP") or "unset"
+        print(f"spark-display: i3 does not run this display (XDG_CURRENT_DESKTOP={desk}); its "
+              "desktop manages the monitors, so nothing was changed (use --force to override)",
+              file=sys.stderr)
+        return 1
+    with Lock():
+        display_cmd = sparklib.load_conf().get("DISPLAY_CMD", "").strip()
+        if display_cmd and not fixture:
+            return run_display_cmd(display_cmd, quiet, hooks, dry_run)
+        try:
+            outputs = parse(query())
+        except Abort as exc:
+            print(f"spark-display: {exc}", file=sys.stderr)
+            sparklib.log(str(exc))
+            return 1
+        plan = make_plan(outputs)
+        if not plan.targets:
+            print(f"spark-display: {plan.note}")
+            sparklib.log(plan.note)
+            return 0
+        notes, args = changes(outputs, plan, primary=keeps_primary())
+        if not args:
+            print("spark-display: layout already up to date")
+            if not fixture:
+                hooks_if_needed(plan.signature(), hooks)
+                if not quiet:
+                    sparklib.notify("Displays: no change", summary(plan), urgency="low",
+                                    icon="video-display")
+            return 0
+        cmd = ["xrandr", *args]
+        if fixture or dry_run:
+            print("would run: " + shlex.join(cmd))
+            return 0
+        try:
+            res = sparklib.run(cmd, timeout=30)
+        except subprocess.TimeoutExpired:
+            res = subprocess.CompletedProcess(cmd, 124, "", "timed out after 30 s")
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout).strip()
+            sparklib.log(f"xrandr failed ({res.returncode}): {shlex.join(cmd)}: {err}")
+            notify_failure(shlex.join(cmd), err)
+            print(f"spark-display: xrandr failed: {err}", file=sys.stderr)
+            return 1
+        clear_failure()
+        sparklib.log(f"applied: {shlex.join(cmd)}  ({'; '.join(notes)})")
+        print("applied: " + shlex.join(cmd))
+        if "--primary" in args:
+            check_primary_kept(plan)
+        hooks_if_needed(plan.signature(), hooks)
+        if not quiet:
+            sparklib.notify("Displays updated", summary(plan), urgency="low", icon="video-display")
+        return 0
+
+
+def status() -> int:
+    try:
+        text = query()
+    except Abort as exc:
+        print(f"spark-display: {exc}", file=sys.stderr)
+        return 1
+    outputs = parse(text)
+    plan = make_plan(outputs)
+    source = os.environ.get("SPARK_XRANDR_FIXTURE") or "xrandr --query"
+    print(f"Outputs ({source}):")
+    shown = [o for o in outputs if o.connected or o.active]
+    width = max([len(o.name) for o in shown] + [8])
+    for o in shown:
+        flags = " ".join(f for f in (o.status, "primary" if o.primary else "") if f)
+        pref = o.preferred.label() if o.preferred else "none"
+        print(f"  {o.name:<{width}}  {flags:<20}  now {o.where():<26}  preferred {pref}")
+    quiet_ones = [o.name for o in outputs if o not in shown]
+    if quiet_ones:
+        print(f"  ({len(quiet_ones)} more disconnected and off: {', '.join(quiet_ones)})")
+    if not outputs:
+        print("  (none found)")
+
+    display_cmd = sparklib.load_conf().get("DISPLAY_CMD", "").strip()
+    if display_cmd:
+        print(f"\nDISPLAY_CMD is set in spark.conf, so `auto` runs it instead of this plan:\n  {display_cmd}")
+    print("\nPlan, left to right:")
+    if not plan.targets:
+        print(f"  nothing: {plan.note}")
+    for t in plan.targets:
+        print(f"  {t.name:<{width}}  {t.where():<26}{'  primary' if t.primary else ''}".rstrip())
+    for name in plan.off:
+        print(f"  {name:<{width}}  off (disconnected but still holds a mode)")
+    for name in plan.skipped:
+        print(f"  {name:<{width}}  left alone (connected, but xrandr lists no usable mode)")
+    if not plan.targets:
+        return 0
+    if not keeps_primary():
+        print("\n(This X server ignored --primary twice, so the primary flag is not compared.)")
+    notes, args = changes(outputs, plan, primary=keeps_primary())
+    if not args:
+        print("\nUp to date: `auto` would change nothing.")
+        return 0
+    print("\nChanges:")
+    for n in notes:
+        print(f"  {n}")
+    print("Command:\n  " + shlex.join(["xrandr", *args]))
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    opts = {a for a in argv if a.startswith("-")}
+    words = [a for a in argv if not a.startswith("-")]
+    if opts & {"-h", "--help"} or words[:1] == ["help"]:
+        print(__doc__.strip())
+        return 0
+    unknown = opts - {"--quiet", "--no-hooks", "--dry-run", "--force"}
+    cmd = words[0] if words else "auto"
+    if unknown or len(words) > 1 or cmd not in ("auto", "status"):
+        print("usage: spark-display [auto|status] [--quiet] [--no-hooks] [--dry-run] [--force]"
+              "  (-h for help)", file=sys.stderr)
+        return 2
+    if cmd == "status":
+        return status()
+    return auto(quiet="--quiet" in opts, hooks="--no-hooks" not in opts,
+                dry_run="--dry-run" in opts, force="--force" in opts)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

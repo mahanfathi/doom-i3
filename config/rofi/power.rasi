@@ -1,0 +1,83 @@
+/* power.rasi: the power menu (bin/spark-power; the bar's power button), on top of
+ * spark.rasi: one row of four big glyph buttons, lock, log out, reboot and power off.
+ * There is no suspend, on purpose (people reach this box over SSH and Tailscale).
+ *
+ * spark-power sends each button as two lines of Pango markup, the glyph and then its
+ * label (-sep, -eh 2), so the glyph takes the row's text colour and lights up in the
+ * accent when its button is selected; the label keeps @fg. The header ends with the
+ * host and its uptime (the -mesg), right-aligned. Typing still filters the buttons;
+ * ← → (or Tab, Ctrl+j/k) move, Enter or a click runs one. confirm.rasi
+ * styles the "Are you sure?" row that log out, reboot and power off open next.
+ */
+
+@import "spark.rasi"
+
+window {
+    width: 640px;
+}
+
+mainbox {
+    children: [ inputbar, listview ];
+}
+
+/* ---- header: glyph, "power" ❯ filter, then host · uptime at the right end ------------- */
+
+inputbar {
+    children: [ textbox-prompt-icon, prompt, textbox-prompt-sep, entry, message ];
+}
+
+textbox-prompt-icon {
+    content: "󰐥";
+}
+
+entry {
+    expand:      false;   /* rofi sizes a message by expanding it, so the filter keeps */
+    width:       120px;   /* a fixed width and the message takes the rest */
+    placeholder: "";
+}
+
+message {
+    expand:           true;
+    padding:          0;
+    background-color: transparent;
+}
+
+textbox {
+    horizontal-align: 1;
+    text-color:       @fg-soft;
+}
+
+/* ---- the buttons ---------------------------------------------------------------------- */
+
+listview {
+    columns:       4;
+    lines:         1;
+    spacing:       12px;
+    fixed-columns: true;
+    fixed-height:  false;
+}
+
+element {
+    orientation:   vertical;
+    padding:       16px 8px;
+    border-radius: 12px;
+    children:      [ element-text ];
+}
+
+element normal.normal,
+element alternate.normal {
+    background-color: @bg-alt;
+    text-color:       @fg-dim;
+}
+
+element selected.normal {
+    background-color: @accent-soft;
+    border-color:     @accent;
+    text-color:       @accent;
+}
+
+element-text {
+    font:             "JetBrainsMono Nerd Font 28";
+    horizontal-align: 0.5;
+    vertical-align:   0.5;
+}

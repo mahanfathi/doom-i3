@@ -1,0 +1,1284 @@
+#!/usr/bin/python3
+"""spark-keys: the Super+/ cheatsheet. Every shortcut on this desktop, searchable.
+
+usage:
+  spark-keys [--page PAGE]    open the cheatsheet in rofi on PAGE (default: all)
+  spark-keys --print [PAGE]   print PAGE as plain aligned text, no X needed (default: all)
+  spark-keys --rofi PAGE      rofi script-mode entry point (rofi runs this, not you)
+  spark-keys -h | --help      show this help
+
+pages:
+  all       every page below, one after another
+  i3        read live from ~/.config/i3/config and its includes ("#:" annotations)
+  terminal  alacritty: vi mode, search, hints, copy and paste, font size
+  tmux      read live from ~/.tmux.conf, plus the tmux defaults it leaves alone
+  vim       the Space-leader keys of config/vim/vimrc, plus windows, netrw, undo, ...
+  zsh       vi-mode editing, history and plugin keys
+  apps      vim keys in rofi, zathura, ranger, btop, nsxiv and copyq
+
+In rofi: type to search (every word, in any order; no typos). Matches keep the
+cheatsheet's order, so i3's own bindings come first. Enter on an i3 row runs that
+binding (on a mode row, enters the mode); other rows just close. Ctrl+l / Ctrl+h (also
+Shift+Right / Shift+Left, Ctrl+Tab) switch pages; Esc or Super+/ closes.
+Without an X display (over SSH, say) it prints the page instead of opening rofi.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import subprocess
+import sys
+import unicodedata
+
+SPARK = os.environ.get("SPARK_HOME") or os.path.expanduser("~/spark-desktop")
+sys.path.insert(0, os.path.join(SPARK, "lib"))
+import sparklib  # noqa: E402
+
+HOME = os.path.expanduser("~")
+XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+
+# Page id (the rofi mode name) and the label its tab shows.
+PAGES = (
+    ("all", "\U000f030c  all"),        # nf-md-keyboard
+    ("i3", "\uf35a  i3"),              # nf-linux-i3
+    ("terminal", "\ue795  terminal"),  # nf-dev-terminal
+    ("tmux", "\uebc8  tmux"),          # nf-cod-terminal_tmux
+    ("vim", "\ue62b  vim"),            # nf-custom-vim
+    ("zsh", "\U000f07b7  zsh"),        # nf-md-console_line
+    ("apps", "\U000f003b  apps"),      # nf-md-apps
+)
+PAGE_IDS = tuple(p for p, _ in PAGES)
+LABELS = dict(PAGES)
+
+# Row layout, in monospace cells. keys.rasi sizes the window for WIDTH cells.
+WIDTH = 122
+GAP = 3
+KEY_MAX = 30
+CAT_MAX = 28
+
+SEQ = " \u25b8 "      # " ▸ " between the steps of a key sequence (Super+R ▸ H)
+WJ = "\u2060"         # WORD JOINER: zero width, invisible, never matches a search
+ELLIPSIS = "\u2026"
+
+# rofi 1.7.5 runs each mode's script at startup, one after another, so the launcher
+# writes every page once and a mode's first call is only this shell line (no Python).
+# Anything else (a missing file, a selection) goes to spark-keys itself. It has no ':'
+# or ',' because rofi splits -modes on both; the paths come in through the environment.
+MODE_SNIPPET = ('[ "$ROFI_RETV" = 0 ] && [ -r "$SPARK_KEYS_DIR/$0.rows" ] && '
+                'exec cat "$SPARK_KEYS_DIR/$0.rows"; exec "$SPARK_KEYS_BIN" --rofi "$0" "$@"')
+
+
+# --------------------------------------------------------------------------------------
+# Small text helpers
+
+def cells(s: str) -> int:
+    """Monospace cells s takes: East Asian wide characters (あ) count as two."""
+    if s.isascii():
+        return len(s)
+    n = 0
+    for ch in s:
+        if unicodedata.combining(ch):
+            continue
+        n += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return n
+
+
+def fit(s: str, width: int) -> str:
+    """s cut to width cells, ending in an ellipsis when it had to be shortened."""
+    if cells(s) <= width:
+        return s
+    out, used = [], 0
+    for ch in s:
+        w = cells(ch)
+        if used + w > width - 1:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out).rstrip() + ELLIPSIS
+
+
+def pad(s: str, width: int) -> str:
+    return s + " " * max(0, width - cells(s))
+
+
+def widefix(s: str) -> str:
+    """s for rofi, with a FOUR-PER-EM SPACE after each wide character. A wide glyph (あ)
+    comes from the CJK fallback font, 1 em wide, a quarter em short of two cells of
+    JetBrainsMono (measured at 12 pt: 16 px against 20), so the columns after it would
+    drift. A space keeps the row free of markup that a search could match."""
+    if s.isascii():
+        return s
+    return "".join(ch + "\u2005" if unicodedata.east_asian_width(ch) in ("W", "F") else ch for ch in s)
+
+
+def oneline(s: str) -> str:
+    """Text that is safe inside one rofi row (no NUL, unit separator or newline)."""
+    return s.replace("\0", "").replace("\x1f", " ").replace("\r", " ").replace("\n", " ")
+
+
+def squash(s: str) -> str:
+    return " ".join(s.split())
+
+
+def tilde(path: str) -> str:
+    return "~" + path[len(HOME):] if path == HOME or path.startswith(HOME + "/") else path
+
+
+class Row:
+    """One cheatsheet entry. cmd is the i3 command a selection runs (None: just close)."""
+    __slots__ = ("keys", "desc", "meta", "cmd")
+
+    def __init__(self, keys: str, desc: str, meta: str = "", cmd: str | None = None):
+        self.keys, self.desc, self.meta, self.cmd = keys, desc, meta, cmd
+
+
+# --------------------------------------------------------------------------------------
+# Key names
+
+MODS = {"mod4": "Super", "mod1": "Alt", "control": "Ctrl", "ctrl": "Ctrl", "shift": "Shift",
+        "mod5": "AltGr", "mode_switch": "AltGr", "mod3": "Mod3", "mod2": "NumLock",
+        "group1": "Group1", "group2": "Group2", "group3": "Group3", "group4": "Group4"}
+MOD_ORDER = {m: i for i, m in enumerate(
+    ("Super", "Ctrl", "Alt", "AltGr", "Mod3", "NumLock", "Group1", "Group2", "Group3", "Group4", "Shift"))}
+
+KEYSYMS = {
+    "return": "Enter", "kp_enter": "Num Enter", "escape": "Esc", "space": "Space", "tab": "Tab",
+    "iso_left_tab": "Shift+Tab", "backspace": "Backspace", "delete": "Del", "insert": "Ins",
+    "home": "Home", "end": "End", "prior": "PgUp", "page_up": "PgUp", "next": "PgDn",
+    "page_down": "PgDn", "left": "\u2190", "down": "\u2193", "up": "\u2191", "right": "\u2192",
+    "print": "PrtSc", "pause": "Pause", "menu": "Menu", "scroll_lock": "ScrLk",
+    "caps_lock": "CapsLk", "num_lock": "NumLk",
+    "grave": "`", "minus": "-", "equal": "=", "bracketleft": "[", "bracketright": "]",
+    "backslash": "\\", "semicolon": ";", "apostrophe": "'", "comma": ",", "period": ".",
+    "slash": "/", "exclam": "!", "at": "@", "numbersign": "#", "dollar": "$", "percent": "%",
+    "asciicircum": "^", "ampersand": "&", "asterisk": "*", "parenleft": "(", "parenright": ")",
+    "underscore": "_", "plus": "+", "braceleft": "{", "braceright": "}", "bar": "|",
+    "colon": ":", "quotedbl": '"', "less": "<", "greater": ">", "question": "?",
+    "asciitilde": "~",
+    "xf86audioraisevolume": "Vol+", "xf86audiolowervolume": "Vol\u2212", "xf86audiomute": "Mute",
+    "xf86audiomicmute": "Mic mute", "xf86audioplay": "Play", "xf86audiopause": "Pause",
+    "xf86audiostop": "Stop", "xf86audionext": "Next", "xf86audioprev": "Prev",
+    "xf86monbrightnessup": "Bright+", "xf86monbrightnessdown": "Bright\u2212",
+    "button1": "Click", "button2": "Middle-click", "button3": "Right-click",
+    "button4": "Scroll \u2191", "button5": "Scroll \u2193", "button6": "Scroll \u2190",
+    "button7": "Scroll \u2192", "button8": "Back button", "button9": "Forward button",
+}
+# Shift plus one of these shows the character it types on a US layout (Shift+; is ":").
+SHIFTED = {"grave": "~", "minus": "_", "equal": "+", "bracketleft": "{", "bracketright": "}",
+           "backslash": "|", "semicolon": ":", "apostrophe": '"', "comma": "<", "period": ">",
+           "slash": "?"}
+KEYPAD = {"add": "+", "subtract": "\u2212", "multiply": "*", "divide": "/", "decimal": ".",
+          "enter": "Enter", "separator": ","}
+# bindcode: X keycodes (evdev + 8) on a US layout.
+KEYCODES = {9: "Escape", 20: "minus", 21: "equal", 22: "BackSpace", 23: "Tab", 34: "bracketleft",
+            35: "bracketright", 36: "Return", 47: "semicolon", 48: "apostrophe", 49: "grave",
+            51: "backslash", 59: "comma", 60: "period", 61: "slash", 65: "space", 66: "Caps_Lock",
+            95: "F11", 96: "F12", 107: "Print", 110: "Home", 111: "Up", 112: "Prior", 113: "Left",
+            114: "Right", 115: "End", 116: "Down", 117: "Next", 118: "Insert", 119: "Delete",
+            121: "XF86AudioMute", 122: "XF86AudioLowerVolume", 123: "XF86AudioRaiseVolume",
+            135: "Menu", 171: "XF86AudioNext", 172: "XF86AudioPlay", 173: "XF86AudioPrev"}
+KEYCODES.update({10 + i: d for i, d in enumerate("1234567890")})
+KEYCODES.update({24 + i: c for i, c in enumerate("qwertyuiop")})
+KEYCODES.update({38 + i: c for i, c in enumerate("asdfghjkl")})
+KEYCODES.update({52 + i: c for i, c in enumerate("zxcvbnm")})
+KEYCODES.update({67 + i: f"F{i + 1}" for i in range(10)})
+
+# Extra search words, so "win", "control" or "escape" find the rows whose keys show
+# Super, Ctrl or Esc.
+SYNONYMS = {
+    "Super": "super win windows logo meta mod4 $mod cmd", "Ctrl": "ctrl control ctl",
+    "Alt": "alt mod1 meta option $alt", "Shift": "shift", "AltGr": "altgr mod5",
+    "Enter": "enter return", "Esc": "escape esc", "Space": "space spacebar", "Tab": "tab",
+    "\u2190": "left arrow", "\u2192": "right arrow", "\u2191": "up arrow", "\u2193": "down arrow",
+    "`": "grave backtick backquote", "~": "tilde grave", "/": "slash", "?": "question slash",
+    ";": "semicolon", ":": "colon semicolon", "'": "apostrophe quote", '"': "quote apostrophe",
+    "-": "minus dash hyphen", "_": "underscore minus", "\\": "backslash", "|": "bar pipe backslash",
+    "[": "bracket bracketleft", "]": "bracket bracketright", "{": "brace bracketleft",
+    "}": "brace bracketright", ",": "comma", ".": "period dot", "<": "less comma",
+    ">": "greater period", "=": "equal", "+": "plus equal",
+    "PrtSc": "print printscreen screenshot", "Vol+": "volume louder raise",
+    "Vol\u2212": "volume quieter lower", "Mute": "mute volume", "Mic mute": "microphone mic",
+    "Play": "play pause media", "Next": "next track media", "Prev": "previous track media",
+    "PgUp": "pageup page up prior", "PgDn": "pagedown page down next", "Del": "delete",
+    "Backspace": "backspace", "Ins": "insert",
+}
+KEY_SEP = re.compile(r" / | \u25b8 |\u2026")
+
+
+def key_words(disp: str) -> str:
+    """Search words for a displayed key string such as 'Super+Shift+H / Super+Shift+←'."""
+    words = []
+    for key in KEY_SEP.split(disp):
+        key = key.strip()
+        # "Ctrl++" is Ctrl and the + key; "Super+/" is Super and the / key
+        toks = key[:-2].split("+") + ["+"] if key.endswith("++") else key.split("+")
+        for tok in toks:
+            syn = SYNONYMS.get(tok.strip())
+            if syn:
+                words.append(syn)
+    return " ".join(dict.fromkeys(words))
+
+
+def keysym_name(sym: str) -> str:
+    low = sym.lower()
+    if low in KEYSYMS:
+        return KEYSYMS[low]
+    if len(sym) == 1:
+        return sym.upper()
+    if low.startswith("kp_"):
+        rest = sym[3:]
+        return "Num " + KEYPAD.get(rest.lower(), keysym_name(rest))
+    if low.startswith("xf86") and len(sym) > 4:   # XF86Calculator -> Calculator
+        words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", sym[4:]).split()
+        return " ".join([words[0]] + [w.lower() for w in words[1:]])
+    if re.fullmatch(r"[fF]\d{1,2}", sym):
+        return sym.upper()
+    return sym
+
+
+def i3_key(kind: str, raw: str) -> str:
+    """'Mod4+Shift+semicolon' -> 'Super+:', 'Mod4+Return' -> 'Super+Enter' (DESIGN §7)."""
+    parts = raw.split("+")
+    if len(parts) > 1 and parts[-1] == "":        # never valid in i3; show it as written
+        return raw
+    *mods, sym = parts
+    names: list[str] = []
+    for m in mods:
+        name = MODS.get(m.lower(), m)
+        if name not in names:
+            names.append(name)
+    if kind == "bindcode" and sym.isdigit():
+        sym = KEYCODES.get(int(sym), "")
+        if not sym:
+            return "+".join(sorted(names, key=lambda n: MOD_ORDER.get(n, 50)) + [f"Code {parts[-1]}"])
+    if "Shift" in names and sym.lower() in SHIFTED:
+        names.remove("Shift")
+        disp = SHIFTED[sym.lower()]
+    else:
+        disp = keysym_name(sym)
+    names.sort(key=lambda n: MOD_ORDER.get(n, 50))
+    return "+".join(names + [disp])
+
+
+def key_spellings(raw: str, disp: str) -> list[str]:
+    """Other ways to write a key, as search words: the i3 config's keysym names with
+    friendly modifiers ('Mod4+Return' -> 'Super+Return'), and Super written as mod, win
+    or $mod ('mod+Enter', 'win+Enter', '$mod+Return')."""
+    parts = raw.split("+")
+    forms = [disp]
+    if len(parts) > 1 and parts[-1]:
+        forms.append("+".join([MODS.get(m.lower(), m) for m in parts[:-1]] + parts[-1:]))
+    for form in list(forms):
+        if "Super" in form:
+            forms += [form.replace("Super", alias) for alias in ("mod", "win", "$mod")]
+    return list(dict.fromkeys(forms))
+
+
+def digit_range(keys: list[str]) -> str | None:
+    """['Super+1', …, 'Super+0'] -> 'Super+1…0' when keys differ only in a run of digit
+    keys. Only whole digit keys count: Super+F1 / Super+F2 stay as they are."""
+    if len(keys) < 2 or any(len(k) < 1 or not k[-1].isdigit() for k in keys):
+        return None
+    stem = keys[0][:-1]
+    if any(k[:-1] != stem for k in keys) or (stem and not stem.endswith("+")):
+        return None
+    digits = "".join(k[-1] for k in keys)
+    if digits in "1234567890" or digits in "0123456789":
+        return f"{stem}{digits[0]}{ELLIPSIS}{digits[-1]}"
+    return None
+
+
+def join_keys(keys: list[str]) -> str:
+    keys = list(dict.fromkeys(keys))
+    return digit_range(keys) or " / ".join(keys)
+
+
+# --------------------------------------------------------------------------------------
+# i3 config (grammar: DESIGN §7). Variable handling follows i3 4.23: each file's `set`
+# lines are all read before any of its lines is expanded (so a file may use a variable
+# above its `set`, and included files see all of the parent's), names match
+# case-insensitively with the longest name winning, and includes are read once each.
+# i3 itself does not expand a variable inside another variable's value; we do, so the
+# cheatsheet shows what such a line was meant to say.
+
+SET_RX = re.compile(r"(?i)^\s*set\s+(\$\S+)[ \t]+(.*)$")
+SET_RES_RX = re.compile(r"(?i)^\s*set_from_resource\s+(\$\S+)\s+\S+[ \t]*(.*)$")
+BIND_RX = re.compile(r"(?i)^(bindsym|bindcode)((?:\s+--[a-z_-]+)*)\s+(\S+)\s+(.*\S)\s*$")
+MODE_RX = re.compile(r'(?i)^mode\s+(?:--pango_markup\s+)?("(?:[^"\\]|\\.)*"|[^\s{]+)\s*(\{)?\s*$')
+MODE_CMD_RX = re.compile(r'(?i)(?:^|[;,])\s*(?:\[[^\]]*\]\s*)?mode\s+("(?:[^"\\]|\\.)*"|[^\s;,]+)')
+ANN_SPLIT = re.compile(r"\s*\|\s*")
+
+
+def i3_unquote(word: str) -> str:
+    if len(word) >= 2 and word[0] == word[-1] == '"':
+        return re.sub(r'\\(["\\])', r"\1", word[1:-1])
+    return word
+
+
+def i3_quote(word: str) -> str:
+    return '"' + word.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def mode_targets(cmd: str) -> list[str]:
+    return [i3_unquote(m.group(1)) for m in MODE_CMD_RX.finditer(cmd)]
+
+
+def logical_lines(text: str) -> list[str]:
+    """Lines with i3's backslash continuations joined (comments never continue)."""
+    out: list[str] = []
+    buf: str | None = None
+    for raw in text.splitlines():
+        buf = raw if buf is None else buf + raw
+        if buf.endswith("\\") and not buf.lstrip().startswith("#"):
+            buf = buf[:-1]
+            continue
+        out.append(buf)
+        buf = None
+    if buf is not None:
+        out.append(buf)
+    return out
+
+
+class Annotation:
+    __slots__ = ("kind", "cat", "desc", "words")
+
+    def __init__(self, kind: str, cat: str = "", desc: str = "", words: str = ""):
+        self.kind, self.cat, self.desc, self.words = kind, cat, desc, words
+
+
+def parse_annotation(line: str) -> Annotation | None:
+    if not line.startswith("#:"):
+        return None
+    body = line[2:]
+    if body.startswith("mode"):
+        return Annotation("mode", cat=body[4:].strip())
+    if re.match(r"\s*hide\b", body):
+        return Annotation("hide")
+    parts = [squash(p) for p in ANN_SPLIT.split(body.strip())]
+    cat = parts[0]
+    desc = parts[1] if len(parts) > 1 else ""
+    if not cat and not desc:
+        return None
+    return Annotation("row", cat or "Other", desc, " ".join(parts[2:]))
+
+
+class Bind:
+    __slots__ = ("mode", "kind", "key", "cmd", "disp")
+
+    def __init__(self, mode: str | None, kind: str, key: str, cmd: str):
+        self.mode, self.kind, self.key, self.cmd = mode, kind, key, cmd
+        self.disp = i3_key(kind, key)
+
+
+class Run:
+    """Consecutive bind lines (no blank or comment line between them) and their annotation."""
+    __slots__ = ("mode", "ann", "binds")
+
+    def __init__(self, mode: str | None, ann: Annotation | None):
+        self.mode, self.ann, self.binds = mode, ann, []
+
+
+class I3Config:
+    def __init__(self) -> None:
+        self.vars: dict[str, str] = {}
+        self.seen: set[str] = set()
+        self.runs: list[Run] = []
+        self.modes: dict[str, str] = {}   # mode name -> label, in order of definition
+
+    # -- reading -----------------------------------------------------------------------
+    def load(self, path: str, depth: int = 0) -> None:
+        real = os.path.realpath(path)
+        if real in self.seen or depth > 16:
+            return
+        self.seen.add(real)
+        try:
+            with open(real, encoding="utf-8", errors="replace") as fh:
+                lines = logical_lines(fh.read())
+        except OSError:
+            return
+        for line in lines:
+            m = SET_RX.match(line) or SET_RES_RX.match(line)
+            if m and m.group(2).strip():
+                self.vars[m.group(1).lower()] = m.group(2)
+        lines = self._expand_all(lines)
+        self._walk(lines, os.path.dirname(real), depth)
+
+    def _expand_all(self, lines: list[str]) -> list[str]:
+        if not self.vars:
+            return lines
+        names = sorted(self.vars, key=len, reverse=True)   # longest first, like i3
+        rx = re.compile("|".join(map(re.escape, names)), re.IGNORECASE)
+        repl = (lambda m: self.vars[m.group(0).lower()])
+        out = []
+        for line in lines:
+            if "$" in line:
+                for _ in range(8):   # repeat for variables inside variables
+                    new = rx.sub(repl, line)
+                    if new == line:
+                        break
+                    line = new
+            out.append(line)
+        return out
+
+    def _walk(self, lines: list[str], base: str, depth: int) -> None:
+        mode: str | None = None       # the mode block we are in
+        ann: Annotation | None = None  # annotation on the line just above
+        run: Run | None = None
+        skip = 0                      # depth inside a block we ignore (bar { colors { } })
+        want_brace: str | None = None  # mode whose "{" is on a later line
+        for raw in lines:
+            s = raw.strip()
+            if skip:
+                skip += s.count("{") - s.count("}")
+                continue
+            if not s:
+                run = ann = None
+                continue
+            if s.startswith("#"):
+                run, ann = None, parse_annotation(s)
+                continue
+            if want_brace is not None:
+                if s == "{":
+                    mode, want_brace = want_brace, None
+                    continue
+                want_brace = None
+            word = s.split(None, 1)[0].lower()
+            if word in ("bindsym", "bindcode"):
+                m = BIND_RX.match(s)
+                if not m:                       # odd line: skip it, keep going
+                    run = ann = None
+                    continue
+                if run is None:
+                    run = Run(mode, ann)
+                    self.runs.append(run)
+                    ann = None
+                run.binds.append(Bind(mode, m.group(1).lower(), m.group(3), m.group(4)))
+                continue
+            run = None
+            if word == "mode":
+                # i3 has no nested modes, so a mode line inside an unclosed block (a
+                # broken config) starts the next mode instead of hiding it
+                m = MODE_RX.match(s)
+                if m:
+                    name = i3_unquote(m.group(1))
+                    label = ann.cat if ann is not None and ann.kind == "mode" and ann.cat else ""
+                    if label or name not in self.modes:
+                        self.modes[name] = label or mode_label(name)
+                    if m.group(2):
+                        mode = name
+                    else:
+                        want_brace = name
+            elif s.startswith("}"):
+                mode = None
+            elif word == "include" and mode is None:
+                self._include(s[7:].strip(), base, depth)
+            elif s.endswith("{"):
+                skip = 1
+            ann = None
+
+    def _include(self, pattern: str, base: str, depth: int) -> None:
+        """i3 expands include patterns with wordexp(3): words, ~, $VARS and globs."""
+        import glob
+        try:
+            words = shlex.split(pattern)
+        except ValueError:
+            words = pattern.split()
+        for w in words:
+            if "$(" in w or "`" in w:           # never run command substitutions
+                continue
+            w = os.path.expanduser(os.path.expandvars(w))
+            if not os.path.isabs(w):
+                w = os.path.join(base, w)       # relative to the including file, like i3
+            paths = sorted(glob.glob(w)) if any(c in w for c in "*?[") else [w]
+            for p in paths:
+                if os.path.isfile(p):
+                    self.load(p, depth + 1)
+
+    # -- cheatsheet rows ---------------------------------------------------------------
+    def sections(self) -> list[tuple[str, list[Row]]]:
+        enter: dict[str, Bind] = {}     # mode -> the binding that switches to it
+        for in_default in (True, False):
+            for run in self.runs:
+                if (run.mode is None) != in_default:
+                    continue
+                for b in run.binds:
+                    for target in mode_targets(b.cmd):
+                        if target in self.modes and target != b.mode:
+                            enter.setdefault(target, b)
+
+        def sequence(mode: str, seen: tuple[str, ...] = ()) -> str:
+            b = enter.get(mode)
+            if b is None or mode in seen:
+                return self.modes.get(mode) or mode_label(mode)
+            if b.mode is None:
+                return b.disp
+            return sequence(b.mode, seen + (mode,)) + SEQ + b.disp
+
+        def cmd_words(cmd: str) -> str:
+            """The command as search words, with a mode's name (its long bar hint, which
+            lists every key of the mode) cut to the mode's label: with matches in order,
+            "lock" must find Lock the screen, not the System mode row above it."""
+            out, last = [], 0
+            for m in MODE_CMD_RX.finditer(cmd):
+                name = i3_unquote(m.group(1))
+                out += [cmd[last:m.start(1)], self.modes.get(name) or mode_label(name)]
+                last = m.end(1)
+            return squash("".join(out) + cmd[last:])
+
+        groups: dict[str, list[Row]] = {}
+        for run in self.runs:
+            ann = run.ann
+            if ann is not None and ann.kind == "hide":
+                continue
+            if ann is not None and ann.kind != "row":
+                ann = None
+            if run.mode is not None:
+                cat = (self.modes.get(run.mode) or mode_label(run.mode)) + " mode"
+            else:
+                cat = ann.cat if ann else "Other"
+            if ann is not None and ann.desc:
+                chunks = [run.binds]            # an annotated run is one row
+            else:                               # otherwise one row per command
+                chunks = []
+                for b in run.binds:
+                    if chunks and chunks[-1][-1].cmd == b.cmd:
+                        chunks[-1].append(b)
+                    else:
+                        chunks.append([b])
+            for chunk in chunks:
+                keys = join_keys([b.disp for b in chunk])
+                if run.mode is not None:
+                    keys = sequence(run.mode) + SEQ + keys
+                    cmd: str | None = "mode " + i3_quote(run.mode)
+                else:
+                    cmds = {b.cmd for b in chunk}
+                    cmd = chunk[0].cmd if len(cmds) == 1 else None
+                desc = ann.desc if ann is not None and ann.desc else squash(chunk[0].cmd)
+                meta = " ".join(dict.fromkeys(
+                    ["i3", cat, ann.words if ann else ""]
+                    + [b.key for b in chunk]
+                    + [s for b in chunk for s in key_spellings(b.key, b.disp)]
+                    + [cmd_words(b.cmd) for b in chunk] + [key_words(keys)]))
+                groups.setdefault(cat, []).append(Row(keys, desc, squash(meta), cmd))
+        other = groups.pop("Other", None)
+        out = list(groups.items())
+        if other:
+            out.append(("Other", other))
+        return out
+
+
+def mode_label(name: str) -> str:
+    """'RESIZE  h/l narrower…' -> 'Resize': a label for a mode block without #:mode."""
+    plain = re.sub(r'<[^>]*>|"', "", name).strip()
+    word = plain.split()[0] if plain.split() else "Unnamed"
+    return word[:1].upper() + word[1:].lower()
+
+
+def find_i3_config() -> str | None:
+    env = os.environ.get("SPARK_KEYS_I3_CONFIG")
+    if env:
+        return env if os.path.isfile(env) else None
+    dirs = [os.path.join(XDG_CONFIG, "i3"), os.path.join(HOME, ".i3")]
+    dirs += [os.path.join(d, "i3") for d in (os.environ.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":") if d]
+    dirs.append("/etc/i3")
+    for d in dirs:
+        path = os.path.join(d, "config")
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def i3_page() -> tuple[list[tuple[str, list[Row]]], str]:
+    path = find_i3_config()
+    if not path:
+        return [("i3", [Row("\u2014", "No i3 config found (looked in ~/.config/i3/config)")])], ""
+    cfg = I3Config()
+    cfg.load(path)
+    sections = cfg.sections()
+    if not sections:
+        sections = [("i3", [Row("\u2014", f"No key bindings found in {tilde(path)}")])]
+    return sections, f"from {tilde(path)}"
+
+
+# --------------------------------------------------------------------------------------
+# tmux: ~/.tmux.conf read live, plus the built-in keys from cheatsheets/tmux.tsv
+
+TMUX_KEYS = {"up": "\u2191", "down": "\u2193", "left": "\u2190", "right": "\u2192",
+             "enter": "Enter", "escape": "Esc", "space": "Space", "tab": "Tab",
+             "btab": "Shift+Tab", "bspace": "Backspace", "dc": "Del", "ic": "Ins",
+             "home": "Home", "end": "End", "npage": "PgDn", "pagedown": "PgDn", "pgdn": "PgDn",
+             "ppage": "PgUp", "pageup": "PgUp", "pgup": "PgUp"}
+TMUX_TABLES = {"prefix": "prefix", "root": "root", "copy-mode-vi": "copy", "copy-mode": "copy",
+               "copy": "copy"}
+HEADER_RX = re.compile(r"^#+\s*[-=*~#\u2500\u2501]{2,}\s*(.*?)\s*[-=*~#\u2500\u2501]*\s*$")
+TMUX_HUMAN = [   # command (start) -> description, for bindings without a comment
+    (r"send-prefix", "Send the prefix to the program (press it twice)"),
+    (r"split-window\b.*-h", "Split side by side"), (r"split-window", "Split stacked"),
+    (r"select-pane\b.*-L", "Focus the pane on the left"),
+    (r"select-pane\b.*-R", "Focus the pane on the right"),
+    (r"select-pane\b.*-U", "Focus the pane above"), (r"select-pane\b.*-D", "Focus the pane below"),
+    (r"resize-pane\b.*-Z", "Zoom the pane (toggle)"),
+    (r"resize-pane\b.*-L", "Resize the pane leftwards"),
+    (r"resize-pane\b.*-R", "Resize the pane rightwards"),
+    (r"resize-pane\b.*-U", "Resize the pane upwards"), (r"resize-pane\b.*-D", "Resize the pane downwards"),
+    (r"new-window", "New window"), (r"kill-pane", "Kill the pane"), (r"kill-window", "Kill the window"),
+    (r"next-window", "Next window"), (r"previous-window", "Previous window"),
+    (r"last-window", "Last window"), (r"last-pane", "Last pane"), (r"detach", "Detach"),
+    (r"copy-mode", "Copy mode"), (r"paste-buffer", "Paste"), (r"choose-tree", "Pick a session or window"),
+    (r"source(-file)?\b", "Reload the config"), (r"display-panes", "Show pane numbers"),
+]
+
+
+def tmux_key_parts(name: str) -> tuple[tuple[str, ...], str]:
+    mods: list[str] = []
+    s = name
+    while len(s) > 2 and s[1] == "-" and s[0] in "CMS":
+        mods.append({"C": "Ctrl", "M": "Alt", "S": "Shift"}[s[0]])
+        s = s[2:]
+    if len(s) == 2 and s[0] == "^":
+        mods.append("Ctrl")
+        s = s[1]
+    base = TMUX_KEYS.get(s.lower(), s)
+    if mods and len(base) == 1 and base.isalpha():
+        base = base.upper()
+    mods.sort(key=lambda n: MOD_ORDER.get(n, 50))
+    return tuple(dict.fromkeys(mods)), base
+
+
+def tmux_keys(names: list[str]) -> str:
+    """Several tmux keys as one label: h/j/k/l, 0…9, Ctrl+←/↓/↑/→, Ctrl+U/D."""
+    parts = [tmux_key_parts(n) for n in dict.fromkeys(names)]
+    if len(parts) == 1:
+        return "+".join(parts[0][0] + (parts[0][1],))
+    mods = parts[0][0]
+    if all(p[0] == mods for p in parts):
+        bases = [p[1] for p in parts]
+        rng = digit_range(bases)
+        if rng:
+            body = rng
+        elif all(len(b) == 1 and (b.isalnum() or b in "\u2190\u2193\u2191\u2192") for b in bases):
+            body = "/".join(bases)
+        else:
+            body = " / ".join(bases)
+        return "+".join(mods + (body,))
+    return " / ".join("+".join(p[0] + (p[1],)) for p in parts)
+
+
+def tmux_label(binds: list[tuple[str, str]], prefix: str) -> str:
+    """[(table, key), …] -> 'Ctrl+A ▸ h/j/k/l' (prefix table), 'Copy ▸ v', or 'Alt+H' (root)."""
+    by_table: dict[str, list[str]] = {}
+    for table, key in binds:
+        by_table.setdefault(table, []).append(key)
+    out = []
+    for table, keys in by_table.items():
+        body = tmux_keys(keys)
+        if table == "prefix":
+            out.append(prefix + SEQ + body)
+        elif table == "root":
+            out.append(body)
+        elif table == "copy":
+            out.append("Copy" + SEQ + body)
+        else:
+            out.append(table + SEQ + body)
+    return " / ".join(out)
+
+
+def tmux_human(cmd: str) -> str:
+    for pattern, text in TMUX_HUMAN:
+        if re.match(pattern, cmd):
+            return text
+    return cmd
+
+
+def tidy_comment(text: str) -> str:
+    """'Use prefix + h, j, k, l to navigate panes' -> 'Navigate panes'."""
+    t = squash(text).rstrip(".")
+    m = re.match(r"(?i)^use (?:the )?prefix\s*\+\s*.+?\s+(?:to|for)\s+(.+)$", t)
+    if m:
+        t = m.group(1)
+    m = re.match(r"(?i)^(.+?),?\s+(?:with|using) (?:the )?prefix\s*\+\s*\S+$", t)
+    if m:
+        t = m.group(1)
+    return t[:1].upper() + t[1:]
+
+
+def tmux_split(line: str) -> list[str]:
+    try:
+        lex = shlex.shlex(line, posix=True)
+        lex.whitespace_split = True
+        lex.commenters = "#"
+        return list(lex)
+    except ValueError:
+        return line.split()
+
+
+class TmuxBind:
+    __slots__ = ("seq", "table", "key", "cmd", "repeat", "note")
+
+    def __init__(self, seq: int, table: str, key: str, cmd: str, repeat: bool, note: str):
+        self.seq, self.table, self.key, self.cmd, self.repeat, self.note = seq, table, key, cmd, repeat, note
+
+    def verb(self) -> str:
+        return self.cmd.split(None, 1)[0] if self.cmd.strip() else ""
+
+
+class TmuxConfig:
+    """~/.tmux.conf and the files it sources, in tmux's order: binding a key again
+    replaces it, and an unbind removes whatever was bound before it."""
+
+    def __init__(self) -> None:
+        self.prefix = "C-b"
+        self.user: set[tuple[str, str]] = set()   # (table, key) the config binds or unbinds
+        self.runs: list[tuple[str, list[str], list[TmuxBind]]] = []   # (category, comment, binds)
+        self.unbinds: list[tuple[int, str, str]] = []                 # (seq, table, key or "*")
+        self.seen: set[str] = set()
+        self.seq = 0
+
+    def load(self, path: str, depth: int = 0) -> None:
+        real = os.path.realpath(path)
+        if real in self.seen or depth > 8:
+            return
+        self.seen.add(real)
+        try:
+            with open(real, encoding="utf-8", errors="replace") as fh:
+                lines = logical_lines(fh.read())
+        except OSError:
+            return
+        self._walk(lines, os.path.dirname(real), depth)
+
+    def _walk(self, lines: list[str], base: str, depth: int) -> None:
+        cat = "General"
+        comment: list[str] = []          # the comment block just above
+        run: list[TmuxBind] | None = None  # consecutive bind lines
+        run_comment: list[str] = []
+
+        def flush() -> None:
+            nonlocal run
+            if run:
+                self.runs.append((cat, run_comment, run))
+            run = None
+
+        it = iter(lines)
+        for raw in it:
+            s = raw.strip()
+            if not s:
+                flush()
+                comment = []
+                continue
+            if s.startswith("#"):
+                flush()
+                m = HEADER_RX.match(s)
+                if m and m.group(1):     # "# --- Pane Navigation (…) ---" names a section
+                    cat = re.sub(r"\s*\(.*\)\s*$", "", m.group(1)) or m.group(1)
+                    comment = []
+                else:
+                    comment.append(s.lstrip("#").strip())
+                continue
+            # %if / %endif can't be evaluated here: the bindings inside still count
+            toks = [] if s.startswith("%") else tmux_split(s)
+            word = toks[0] if toks else ""
+            if word in ("bind", "bind-key"):
+                if toks[-1] == "{":      # a { … } command block spanning lines
+                    body = []
+                    for nxt in it:
+                        if nxt.strip() == "}":
+                            break
+                        body.append(nxt.strip())
+                    toks = toks[:-1] + ["; ".join(body)]
+                b = self._bind(toks)
+                if b is not None:
+                    if run is None:
+                        run, run_comment, comment = [], comment, []
+                    run.append(b)
+                    continue
+            flush()                      # anything else (or an odd bind line) ends the run
+            comment = []
+            if word in ("unbind", "unbind-key"):
+                self._unbind(toks)
+            elif word in ("set", "set-option") and "prefix" in toks:
+                i = toks.index("prefix")
+                if i + 1 < len(toks):
+                    self.prefix = toks[i + 1]
+            elif word in ("source", "source-file"):
+                import glob
+                for arg in toks[1:]:
+                    if arg.startswith("-"):
+                        continue
+                    p = os.path.expanduser(os.path.expandvars(arg))
+                    if not os.path.isabs(p):
+                        p = os.path.join(base, p)
+                    for f in sorted(glob.glob(p)):
+                        self.load(f, depth + 1)
+        flush()
+
+    def _bind(self, toks: list[str]) -> TmuxBind | None:
+        """bind[-key] [-nr] [-N note] [-T table] KEY COMMAND… (None for an odd line)."""
+        table, repeat, note = "prefix", False, ""
+        i = 1
+        while i < len(toks) and re.fullmatch(r"-[nrNT]+", toks[i]):
+            for flag in toks[i][1:]:
+                if flag == "n":
+                    table = "root"
+                elif flag == "r":
+                    repeat = True
+                elif flag in "TN" and i + 1 < len(toks):
+                    i += 1
+                    if flag == "T":
+                        table = toks[i]
+                    else:
+                        note = toks[i]
+            i += 1
+        if i + 1 >= len(toks):
+            return None
+        table = TMUX_TABLES.get(table, table)
+        key = toks[i]
+        self.user.add((table, key))
+        self.seq += 1
+        return TmuxBind(self.seq, table, key, " ".join(toks[i + 1:]), repeat, note)
+
+    def _unbind(self, toks: list[str]) -> None:
+        """unbind[-key] [-anq] [-T table] [KEY]: forgets earlier binds of KEY (or all)."""
+        table, every = "prefix", False
+        i = 1
+        while i < len(toks) and toks[i].startswith("-") and len(toks[i]) > 1:
+            if "n" in toks[i]:
+                table = "root"
+            if "a" in toks[i]:
+                every = True
+            if "T" in toks[i] and i + 1 < len(toks):
+                i += 1
+                table = toks[i]
+            i += 1
+        table = TMUX_TABLES.get(table, table)
+        key = "*" if every else (toks[i] if i < len(toks) else "")
+        if key:
+            self.user.add((table, key))
+            self.seq += 1
+            self.unbinds.append((self.seq, table, key))
+
+    def sections(self) -> dict[str, list[Row]]:
+        """Rows by category. A comment above a run of binds describes the first group of
+        them that share a table and a command (h/j/k/l → select-pane becomes one row);
+        a bind with -N keeps its own note; the rest are described by their command."""
+        last: dict[tuple[str, str], int] = {}
+        for _, _, binds in self.runs:
+            for b in binds:
+                last[(b.table, b.key)] = b.seq
+
+        def alive(b: TmuxBind) -> bool:
+            if last.get((b.table, b.key)) != b.seq:
+                return False                    # bound again further down
+            return not any(seq > b.seq and table == b.table and key in (b.key, "*")
+                           for seq, table, key in self.unbinds)
+
+        prefix = self.prefix_label()
+        out: dict[str, list[Row]] = {}
+        for cat, comment, binds in self.runs:
+            groups: list[list[TmuxBind]] = []
+            for b in filter(alive, binds):
+                prev = groups[-1] if groups else None
+                if (comment and prev is not None and not b.note and not prev[0].note
+                        and prev[-1].table == b.table and prev[-1].verb() == b.verb()):
+                    prev.append(b)
+                else:
+                    groups.append([b])
+            for n, g in enumerate(groups):
+                if g[0].note:
+                    desc = g[0].note
+                elif comment and n == 0:
+                    desc = tidy_comment(" ".join(comment))
+                else:
+                    desc = tmux_human(g[0].cmd)
+                if any(b.repeat for b in g):
+                    desc += " \u00b7 repeatable"
+                meta = " ".join(["tmux", cat] + [b.key for b in g] + [b.cmd for b in g])
+                label = tmux_label([(b.table, b.key) for b in g], prefix)
+                out.setdefault(cat, []).append(Row(label, desc, squash(f"{meta} {key_words(label)}")))
+        return out
+
+    def prefix_label(self) -> str:
+        return tmux_keys([self.prefix]) if self.prefix.lower() != "none" else "prefix"
+
+
+def find_tmux_conf() -> str | None:
+    env = os.environ.get("SPARK_KEYS_TMUX_CONF")
+    if env:
+        return env if os.path.isfile(env) else None
+    for path in (os.path.join(HOME, ".tmux.conf"), os.path.join(XDG_CONFIG, "tmux", "tmux.conf")):
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def tmux_page() -> tuple[list[tuple[str, list[Row]]], str]:
+    conf = TmuxConfig()
+    path = find_tmux_conf()
+    if path:
+        conf.load(path)
+    prefix = conf.prefix_label()
+    sections: dict[str, list[Row]] = {"General": [Row(prefix, "The prefix: press it, then one of the keys below",
+                                                      "tmux prefix leader")]}
+    for cat, rows in conf.sections().items():
+        sections.setdefault(cat, []).extend(rows)
+    suffix = " (built-in)" if path else ""
+    for cat, keys_field, desc, words in read_tsv("tmux"):
+        fields = keys_field.split()
+        table = TMUX_TABLES.get(fields[0], fields[0]) if fields else ""
+        keys = fields[1:]
+        if not keys:
+            continue
+        if (table, "*") in conf.user or any((table, k) in conf.user for k in keys):
+            continue                            # your config changed this key
+        label = tmux_label([(table, k) for k in keys], prefix)
+        sections.setdefault(cat + suffix, []).append(
+            Row(label, desc, squash(f"tmux {cat} {' '.join(keys)} {words} {key_words(label)}")))
+    note = f"from {tilde(path)} \u00b7 prefix {prefix}" if path else f"tmux defaults (no ~/.tmux.conf) \u00b7 prefix {prefix}"
+    return list(sections.items()), note
+
+
+# --------------------------------------------------------------------------------------
+# TSV pages: category<TAB>keys<TAB>description[<TAB>keywords], '#' comments
+
+def read_tsv(page: str) -> list[tuple[str, str, str, str]]:
+    path = os.path.join(SPARK, "cheatsheets", f"{page}.tsv")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split("\t")]
+        if len(parts) < 3 or not all(parts[:3]):
+            continue                            # odd line: skip it
+        out.append((parts[0], parts[1], parts[2], " ".join(parts[3:])))
+    return out
+
+
+def tsv_page(page: str) -> tuple[list[tuple[str, list[Row]]], str]:
+    sections: dict[str, list[Row]] = {}
+    for cat, keys, desc, words in read_tsv(page):
+        meta = f"{page} {cat} {words} {key_words(keys)}"
+        sections.setdefault(cat, []).append(Row(keys, desc, squash(meta)))
+    if not sections:
+        sections = {page: [Row("\u2014", f"Nothing here: cheatsheets/{page}.tsv is missing or empty")]}
+    notes = {"terminal": "alacritty", "zsh": "vi mode, as set up in ~/.zshrc",
+             "vim": "leader: Space \u00b7 config/vim/vimrc",
+             "apps": "rofi \u00b7 zathura \u00b7 ranger \u00b7 btop \u00b7 nsxiv \u00b7 copyq"}
+    return list(sections.items()), notes.get(page, "")
+
+
+# --------------------------------------------------------------------------------------
+# Pages
+
+_cache: dict[str, tuple[list[tuple[str, list[Row]]], str]] = {}
+
+
+def build(page: str) -> tuple[list[tuple[str, list[Row]]], str]:
+    """(sections, note) for a page; a broken source shows as one row, never a crash."""
+    if page in _cache:
+        return _cache[page]
+    if page == "all":
+        sections = []
+        for p in PAGE_IDS[1:]:
+            sections += [(f"{p} \u00b7 {title}", rows) for title, rows in build(p)[0]]
+        result = (sections, " \u00b7 ".join(PAGE_IDS[1:]))
+    else:
+        try:
+            if page == "i3":
+                result = i3_page()
+            elif page == "tmux":
+                result = tmux_page()
+            else:
+                result = tsv_page(page)
+        except Exception as exc:  # noqa: BLE001 - one odd input must not take the cheatsheet down
+            sparklib.log(f"spark-keys: page {page}: {exc!r}")
+            result = ([(page, [Row("\u2014", f"Could not read this page ({type(exc).__name__}); "
+                                             "see ~/.local/state/spark-desktop/spark.log")])], "")
+    _cache[page] = result
+    return result
+
+
+def runnable(page: str) -> bool:
+    return page in ("all", "i3")
+
+
+def column_widths(sections: list[tuple[str, list[Row]]], budget: int | None) -> tuple[int, int, int]:
+    """(keys, description, category) column widths in cells. With a budget (rofi) the
+    columns are capped and the description fills the rest, so categories line up at the
+    right edge; without one (plain text) every column is as wide as its longest entry."""
+    rows = [r for _, rs in sections for r in rs]
+    kw = max((cells(r.keys) for r in rows), default=4)
+    cw = max((cells(t) for t, _ in sections), default=4)
+    dw = max((cells(r.desc) for r in rows), default=10)
+    if budget is not None:
+        kw, cw = min(KEY_MAX, kw), min(CAT_MAX, cw)
+        dw = budget - kw - cw - 2 * GAP
+    return kw, dw, cw
+
+
+# --------------------------------------------------------------------------------------
+# rofi
+
+_colors: dict[str, str] = {}
+
+
+def palette() -> dict[str, str]:
+    """Row colours from the current theme (Midnight's when it can't be read)."""
+    if not _colors:
+        _colors.update({"accent": "#bb9af7", "accent2": "#7dcfff", "muted": "#565f89", "fg": "#c0caf5"})
+        try:
+            theme = sparklib.load_theme()
+            _colors.update({k: theme[k] for k in list(_colors)
+                            if re.fullmatch(r"#[0-9A-Fa-f]{6}", theme.get(k, ""))})
+        except (OSError, KeyError, ValueError):
+            pass
+    return _colors
+
+
+def message(page: str, note: str, col: dict[str, str]) -> str:
+    hints = [("type", "to search")]
+    if runnable(page):
+        hints.append(("\u23ce", "run"))
+    hints += [("ctrl+h/l", "pages"), ("esc", "close")]
+    text = " \u00b7 ".join(f"<span foreground='{col['accent2']}'><b>{k}</b></span> {v}" for k, v in hints)
+    if note:
+        # 72 % of the text colour: secondary, yet above 4.5:1 (muted is below it on menus)
+        text += f"<span alpha='72%'>{' ' * 6}{sparklib.pango(note)}</span>"
+    return text
+
+
+def rofi_page(page: str) -> str:
+    """The rofi script-mode output for a page: mode options, then one line per row."""
+    sections, note = build(page)
+    col = palette()
+    kw, dw, cw = column_widths(sections, WIDTH)
+    gap = " " * GAP
+
+    def esc(text: str) -> str:   # widths are counted before widefix adds its spaces
+        return sparklib.pango(widefix(text))
+
+    key_open = f"<span foreground='{col['accent']}'><b>"
+    cat_open = f"<span foreground='{col['muted']}'>"   # header rules
+    # The category column: 72 % of the row's colour reads as secondary and stays above
+    # 4.5:1 even on a selected row (muted text measures 2.8 to 4.0:1 on the menus).
+    soft_open = "<span alpha='72%'>"
+    lines = [f"\0prompt\x1f{LABELS.get(page, page)}", "\0markup-rows\x1ftrue", "\0no-custom\x1ftrue",
+             "\0message\x1f" + oneline(message(page, note, col))]
+    headers = []
+    for title, rows in sections:
+        headers.append(len(lines) - 4)
+        rule = "\u2500" * max(3, WIDTH - cells(title) - 4)
+        # A WORD JOINER between the title's letters keeps a search from ever matching a
+        # header (its rows carry the title in their meta): with matches in cheatsheet
+        # order, a matching header would sit on top, where Enter does nothing.
+        text = (f"{cat_open}\u2500\u2500 </span><span foreground='{col['accent2']}'><b>"
+                f"{esc(WJ.join(title))}</b></span>{cat_open} {rule}</span>")
+        lines.append(oneline(text) + "\0nonselectable\x1ftrue")
+        cat = fit(title, cw)
+        for r in rows:
+            k, d = fit(r.keys, kw), fit(r.desc, dw)
+            # Spaces line the columns up; the zero-width padding after the category gives
+            # every row the same length without overflowing it.
+            text = (f"{key_open}{esc(k)}</b></span>{' ' * (kw - cells(k))}{gap}"
+                    f"{esc(d)}{' ' * (dw - cells(d))}{gap}{soft_open}{esc(cat)}</span>"
+                    f"{WJ * (cw - cells(cat))}")
+            extras = [] if r.cmd is None else ["info", oneline(r.cmd)]
+            extras += ["meta", oneline(f"{page} {title} {r.meta}")]
+            lines.append(oneline(text) + "\0" + "\x1f".join(extras))
+    lines.insert(4, "\0active\x1f" + ",".join(map(str, headers)))   # header rows: styled apart
+    return "\n".join(lines) + "\n"
+
+
+def run_i3(cmd: str) -> None:
+    """Run an i3 command once rofi has let go of the keyboard; say so if i3 refuses it."""
+    sparklib.log(f"spark-keys: i3-msg {cmd}")
+    body = shlex.quote(f"i3 could not run: {cmd}")
+    sparklib.defer(f"i3-msg -- {shlex.quote(cmd)} >/dev/null 2>&1 || "
+                   f"notify-send -a spark-desktop -u normal Cheatsheet {body}")
+
+
+def rofi_mode(page: str) -> int:
+    """Script-mode protocol (rofi-script(5)): ROFI_RETV 0 lists, 1 is a selection."""
+    if page not in PAGE_IDS:
+        page = "all"
+    retv = os.environ.get("ROFI_RETV", "0")
+    if retv == "0":
+        try:
+            sys.stdout.write(rofi_page(page))
+            sys.stdout.flush()
+        except BrokenPipeError:                 # rofi went away first: nothing to do
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    elif retv == "1":
+        cmd = os.environ.get("ROFI_INFO", "").strip()
+        if cmd:
+            run_i3(cmd)
+    # Printing nothing after a selection closes rofi.
+    return 0
+
+
+def rofi_files() -> list[str]:
+    """rofi's -config/-theme arguments: keys.rasi, from ~/.config/rofi or else the repo."""
+    installed = os.path.join(XDG_CONFIG, "rofi")
+    repo = os.path.join(SPARK, "config", "rofi")
+    renderer = os.path.join(SPARK, "bin", "spark-theme")
+    if not os.path.isfile(os.path.join(repo, "colors.rasi")) and os.access(renderer, os.X_OK):
+        # colors.rasi is generated; without it spark.rasi (and every menu) fails to load
+        sparklib.log("spark-keys: config/rofi/colors.rasi missing, running spark-theme render")
+        try:
+            sparklib.run([renderer, "render"], timeout=20)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    for d in (installed, repo):
+        if all(os.path.isfile(os.path.join(d, f)) for f in ("keys.rasi", "spark.rasi", "colors.rasi")):
+            args = ["-theme", os.path.join(d, "keys.rasi")]
+            # not installed yet: the repo's config.rasi still gives the vim keys
+            if not os.path.isfile(os.path.join(installed, "config.rasi")) and \
+                    os.path.isfile(os.path.join(repo, "config.rasi")):
+                args = ["-config", os.path.join(repo, "config.rasi")] + args
+            return args
+    # No usable spark theme: skip every config too (config.rasi's @theme would fail the
+    # same way) and use rofi's own look, still with the page tabs.
+    return ["-config", "/dev/null",
+            "-theme-str", "window { width: 1300px; } listview { lines: 18; } "
+                          "mainbox { children: [ inputbar, message, listview, mode-switcher ]; }"]
+
+
+def launch(page: str) -> int:
+    if not os.environ.get("DISPLAY"):
+        return print_page(page)                 # no X (over SSH): print it instead
+    if not sparklib.have("rofi"):
+        sparklib.notify("Cheatsheet needs rofi", "Install it with: sudo apt install rofi")
+        return print_page(page)
+    rows_dir = os.path.join(str(sparklib.RUN), "keys")
+    try:
+        os.makedirs(rows_dir, exist_ok=True)
+        for p in PAGE_IDS:
+            sparklib.atomic_write(os.path.join(rows_dir, f"{p}.rows"), rofi_page(p))
+    except OSError as exc:
+        sparklib.log(f"spark-keys: cannot write {rows_dir}: {exc}")
+        rows_dir = "/nonexistent"               # every page then comes from spark-keys --rofi
+    for var in ("ROFI_RETV", "ROFI_INFO", "ROFI_DATA", "ROFI_OUTSIDE"):
+        os.environ.pop(var, None)               # stale ones (from a menu that started us) must not leak
+    os.environ["SPARK_KEYS_DIR"] = rows_dir
+    os.environ["SPARK_KEYS_BIN"] = os.path.abspath(__file__)
+    snippet = shlex.quote(MODE_SNIPPET)
+    modes = ",".join(f"{p}:sh -c {snippet} {p}" for p in PAGE_IDS)
+    # rofi 1.7.5 matches script rows against their raw Pango markup, so fuzzy matching
+    # would hit tag text: plain substrings per word stay precise. Matches keep the
+    # cheatsheet's order (no sorting): rofi's fzf scorer favours a match late in the row,
+    # i.e. the category column, which put an alacritty, CopyQ or zathura row above the
+    # obvious i3 one, and Enter then ran nothing (or the wrong binding). In order, i3's
+    # own bindings come first. rofi keeps the selected index while you type, so the
+    # first match is the one Enter runs. Super+/ again closes it, like the key that
+    # opened it (instead of typing a "/", which matches every row's markup).
+    args = ["rofi", "-show", page, "-modes", modes, *rofi_files(),
+            "-matching", "normal", "-tokenize", "-no-sort",
+            "-kb-cancel", "Escape,Control+g,Control+bracketleft,Super+slash",
+            "-no-case-sensitive", "-no-show-icons"]
+    try:
+        os.execvp("rofi", args)
+    except OSError as exc:
+        sparklib.log(f"spark-keys: rofi failed: {exc}")
+        return 1
+    return 0
+
+
+# --------------------------------------------------------------------------------------
+# Plain text
+
+_ansi: dict[str, int] = {}
+
+
+def ansi16(hexcolor: str) -> int:
+    """The nearest of the 16 ANSI colours (by the theme's own color0..15), for terminals
+    without 24-bit colour: an SGR foreground code (30-37, 90-97)."""
+    if hexcolor in _ansi:
+        return _ansi[hexcolor]
+    try:
+        theme = sparklib.load_theme()
+    except (OSError, KeyError, ValueError):
+        theme = {}
+    want = tuple(int(hexcolor[i:i + 2], 16) for i in (1, 3, 5))
+    best, code = None, 37
+    for n in range(1, 16):                      # never 0: black text on a dark terminal
+        slot = theme.get(f"color{n}", "")
+        if not re.fullmatch(r"#[0-9A-Fa-f]{6}", slot):
+            continue
+        rgb = tuple(int(slot[i:i + 2], 16) for i in (1, 3, 5))
+        d = sum((a - b) ** 2 for a, b in zip(want, rgb))
+        if best is None or d < best:
+            best, code = d, (30 + n if n < 8 else 82 + n)
+    _ansi[hexcolor] = code
+    return code
+
+
+def print_page(page: str) -> int:
+    sections, note = build(page)
+    kw, dw, _ = column_widths(sections, None)
+    # 24-bit colour only where the terminal says it has it (ssh does not pass COLORTERM
+    # on), else the nearest ANSI colours; none for NO_COLOR, TERM=dumb or a pipe
+    mode = sparklib.colour_mode() if sys.stdout.isatty() else "none"
+    tty = mode != "none"
+    if tty:
+        col = palette()
+
+        def paint(text: str, hexcolor: str, bold: bool = False) -> str:
+            if mode == "true":
+                r, g, b = (int(hexcolor[i:i + 2], 16) for i in (1, 3, 5))
+                return f"\033[{'1;' if bold else ''}38;2;{r};{g};{b}m{text}\033[0m"
+            return f"\033[{'1;' if bold else ''}{ansi16(hexcolor)}m{text}\033[0m"
+    out = []
+    if note:
+        out.append(note if not tty else paint(note, col["muted"]))
+    for title, rows in sections:
+        rule = "\u2500" * max(3, kw + dw + 2 * 2 - cells(title) - 4)
+        head = f"\u2500\u2500 {title} {rule}"
+        out.append(("\n" if out else "") + (paint(head, col["accent2"], True) if tty else head))
+        for r in rows:
+            k, d = pad(r.keys, kw), pad(r.desc, dw)
+            if tty:
+                out.append(f"{paint(k, col['accent'], True)}  {d}  {paint(title, col['muted'])}")
+            else:
+                out.append(f"{k}  {d}  {title}")
+    try:
+        sys.stdout.write("\n".join(out) + "\n")
+        sys.stdout.flush()
+    except BrokenPipeError:                     # `spark-keys --print | head` is fine
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    return 0
+
+
+# --------------------------------------------------------------------------------------
+
+def usage_error(msg: str) -> int:
+    print(f"spark-keys: {msg}\n", file=sys.stderr)
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        return launch("all")
+    opt, rest = argv[0], argv[1:]
+    if opt.startswith("--page="):
+        opt, rest = "--page", [opt[7:]] + rest
+    if opt in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if opt == "--rofi":
+        return rofi_mode(rest[0] if rest else "all")
+    if opt in ("--page", "--print"):
+        page = rest[0] if rest else ("all" if opt == "--print" else "")
+        if page not in PAGE_IDS:
+            return usage_error(f"unknown page '{page}' (pages: {', '.join(PAGE_IDS)})")
+        return print_page(page) if opt == "--print" else launch(page)
+    return usage_error(f"unknown option '{opt}'")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

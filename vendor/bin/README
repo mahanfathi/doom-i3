@@ -1,0 +1,5 @@
+Built by ../build.sh (Docker, Ubuntu 24.04 arm64). Not hand-edited.
+  picom          v13 compositor (animations, window rules)
+  i3lock-color   2.13.c.5 lock screen
+  VERSIONS       pinned source commits
+spark-compositor and spark-lock use these when they run, else the apt versions.

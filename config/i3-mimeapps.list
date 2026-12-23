@@ -1,0 +1,14 @@
+# spark-desktop: default applications for the i3 session only.
+# Linked to ~/.config/i3-mimeapps.list. GLib and xdg-mime read <desktop>-mimeapps.list
+# before mimeapps.list when XDG_CURRENT_DESKTOP=i3, so these win in i3 while GNOME keeps
+# the user's own ~/.config/mimeapps.list (browser, Nautilus, ...) unchanged.
+# Each value is a list in order of preference; the first installed app is used.
+
+[Default Applications]
+application/pdf=org.pwmt.zathura.desktop;org.pwmt.zathura-pdf-poppler.desktop;
+image/png=nsxiv.desktop;
+image/jpeg=nsxiv.desktop;
+image/gif=nsxiv.desktop;
+image/webp=nsxiv.desktop;
+image/bmp=nsxiv.desktop;
+image/tiff=nsxiv.desktop;

@@ -1,0 +1,23 @@
+/* menu.rasi: compact centred menus on top of spark.rasi: spark-mark goto, dunst's
+ * context menu, and pickers that have no theme of their own. The window shrinks to the
+ * rows it has (up to 8), so short menus stay short.
+ * Callers may swap the glyph: -theme-str 'textbox-prompt-icon { content: "..."; }' */
+
+@import "spark.rasi"
+
+window {
+    width: 480px;
+}
+
+listview {
+    lines:        8;
+    fixed-height: false;
+}
+
+counter {
+    enabled: false;   /* "4/4" is noise in a short menu */
+}
+
+entry {
+    placeholder: "Filter…";
+}

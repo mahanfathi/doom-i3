@@ -1,0 +1,64 @@
+# spark-desktop apt packages (Ubuntu 24.04 noble, arm64). One per line; '#' starts a comment.
+# Installed by setup-system.sh with --no-install-recommends, and by test/Dockerfile.
+
+# --- window manager & session ---
+i3-wm                 # tiling WM 4.23 (gaps built in), i3-msg, i3-input, i3-nagbar
+i3lock                # screen locker (fallback); its /etc/pam.d/i3lock also serves vendor/bin/i3lock-color
+xss-lock              # lock on idle / screensaver events
+picom                 # compositor 10.2 (fallback for vendor/bin/picom v13): corners, shadows, blur
+polybar               # status bar 3.7
+rofi                  # launcher / menus 1.7.5 (cheatsheet, palette, power, clipboard)
+dunst                 # notification daemon 1.9
+libnotify-bin         # notify-send
+xsettingsd            # GTK theme/font/DPI settings outside GNOME
+dex                   # run XDG autostart entries (nm-applet, snap userd, ...)
+policykit-1-gnome     # polkit authentication agent
+python3-i3ipc         # i3 IPC for the autotiling/centering daemon
+python3-xlib          # RandR hotplug listener
+python3-numpy         # wallpaper generator
+python3-pil           # wallpaper generator
+
+# --- terminal & look ---
+alacritty             # GPU terminal 0.13
+feh                   # wallpaper setter
+papirus-icon-theme    # icons for rofi / dunst
+librsvg2-common       # SVG loader for gdk-pixbuf: Papirus icons are SVG (rofi, dunst)
+fonts-noto-color-emoji
+fonts-noto-cjk        # Japanese glyphs (mozc) in bar / menus
+cava                  # audio visualizer (themed; Super+o then v)
+
+# --- runtime libraries of the vendored builds (vendor/bin: picom v13, i3lock-color) ---
+libev4t64
+libconfig9
+libepoxy0
+libxcb-composite0
+libxcb-xrm0
+libxcb-xinerama0
+libxkbcommon-x11-0
+libjpeg-turbo8
+libgif7
+
+# --- desktop utilities ---
+x11-xserver-utils     # xrandr, xset, xsetroot, xrdb
+x11-utils             # xprop, xdpyinfo, xwininfo
+xinput                # mouse natural scroll / accel
+xdotool               # focused window pid, key events
+xcape                 # Caps Lock: tap = Escape, hold = Ctrl
+jq                    # JSON from i3-msg / tailscale
+maim                  # screenshots
+slop                  # region selection for maim
+xclip                 # clipboard from scripts
+imagemagick           # lock-screen background (blur, theme grade, eclipse)
+copyq                 # clipboard history ("registers")
+playerctl             # media keys
+pavucontrol           # audio mixer GUI
+arandr                # display layout GUI
+
+# --- vim-flavoured apps ---
+zathura               # PDF viewer with vim keys
+zathura-pdf-poppler
+ranger                # file manager with vim keys
+nsxiv                 # image viewer with vim keys
+btop                  # system monitor (vim_keys on)
+nvtop                 # GPU monitor
+vim-gtk3              # vim with the clipboard ("+y reaches CopyQ); config/vim/vimrc

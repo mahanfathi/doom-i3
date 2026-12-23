@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# spark-dropdown: toggle the quake-style terminal (Super+`).
+# The window is an alacritty with instance/class "spark-dropdown". i3's for_window rule floats
+# it at 70% x 50%, centred, and parks it in the scratchpad. This script starts it when it is
+# absent; otherwise it shows it (re-sized for the current monitor and hung from the top of
+# the workspace, level with the tiled windows, centred across), focuses it when it is
+# visible but unfocused, or hides it when it has focus.
+SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
+# shellcheck source=../lib/spark.sh
+. "$SPARK/lib/spark.sh"
+set -u -o pipefail
+
+INST=spark-dropdown
+CRIT="[instance=\"^$INST\$\"]"
+GEOMETRY="resize set 70 ppt 50 ppt, move position center"
+
+case "${1:-}" in
+  -h|--help) echo "usage: spark-dropdown    (toggle the dropdown terminal)"; exit 0 ;;
+  "") ;;
+  *) echo "usage: spark-dropdown" >&2; exit 2 ;;
+esac
+
+have i3-msg || exit 1
+
+# where → "<dropdown workspace>\t<focused workspace>\t<dropdown focused: true|false>";
+# "-" = no dropdown, "?" = it exists but jq is missing, so where it is is unknown.
+where() {
+  local tree
+  tree=$(i3-msg -t get_tree 2>/dev/null) || { printf -- '-\t-\tfalse\n'; return; }
+  if ! have jq; then
+    case "$tree" in
+      *"\"instance\":\"$INST\""*) printf '?\t?\tfalse\n' ;;
+      *) printf -- '-\t-\tfalse\n' ;;
+    esac
+    return
+  fi
+  jq -r --arg inst "$INST" '
+    [ .. | objects | select(.type == "workspace") | . as $ws
+      | .. | objects
+      | select(.focused == true or (.window_properties.instance? // "") == $inst)
+      | { ws: $ws.name, dd: ((.window_properties.instance? // "") == $inst), focused } ] as $hits
+    | [ (first($hits[] | select(.dd) | .ws) // "-"),
+        (first($hits[] | select(.focused) | .ws) // "-"),
+        ([$hits[] | select(.dd and .focused)] | length > 0) ] | @tsv' <<<"$tree" 2>/dev/null ||
+    printf -- '-\t-\tfalse\n'
+}
+
+ok() {  # ok REPLY → true if every command in an i3-msg JSON reply succeeded
+  [[ "$1" == *'"success":true'* && "$1" != *'"success":false'* ]]
+}
+
+hang() {  # hang it from the top of the workspace, level with the tiled windows' tops
+  local wsy x
+  have jq || return 0
+  wsy=$(i3-msg -t get_workspaces 2>/dev/null | jq -r '.[] | select(.focused) | .rect.y') || return 0
+  x=$(i3-msg -t get_tree 2>/dev/null | jq -r --arg inst "$INST" \
+      '[.. | objects | select(.type == "floating_con") | select(any(.nodes[]?; .window_properties.instance? == $inst))][0].rect.x // empty') || return 0
+  [[ "$wsy" =~ ^[0-9]+$ && "$x" =~ ^[0-9]+$ ]] || return 0
+  i3-msg -q "$CRIT move position $x px $((wsy + ${GAPS_INNER:-10})) px" >/dev/null 2>&1
+}
+
+show() {  # bring it here, sized for this monitor (it may have last been shown on another one)
+  if ! ok "$(i3-msg "$CRIT scratchpad show, $GEOMETRY" 2>/dev/null)"; then
+    # Not a scratchpad window (no i3 rule, or it was tiled by hand): adopt it, then show it.
+    i3-msg -q "$CRIT floating enable, move scratchpad" >/dev/null 2>&1
+    i3-msg -q "$CRIT scratchpad show, $GEOMETRY" >/dev/null 2>&1
+  fi
+  hang
+}
+
+hide() {  # with criteria, `scratchpad show` hides a window shown on this workspace
+  ok "$(i3-msg "$CRIT scratchpad show" 2>/dev/null)" ||
+    i3-msg -q "$CRIT floating enable, move scratchpad" >/dev/null 2>&1
+}
+
+launch() {
+  local _ state="-"
+  # A second key press while the terminal is still starting must not spawn another one.
+  exec 8>"$SPARK_RUN/$INST.lock"
+  flock -n 8 || exit 0
+  # spark_term says why (once) and opens x-terminal-emulator instead when alacritty is
+  # missing or cannot start: no dropdown then, but still a terminal.
+  # 8>&- : the terminal (and whatever runs in it) must not inherit the lock
+  spark_term --class "$INST" --title dropdown 8>&-
+  for _ in $(seq 50); do              # up to 5 s for the window to map
+    sleep 0.1
+    state=$(where | cut -f1)
+    [ "$state" != "-" ] && break
+  done
+  if [ "$state" = "-" ]; then
+    spark_log "the dropdown terminal did not appear within 5 s"
+    exit 1
+  fi
+  show                                # the i3 rule parks new dropdowns in the scratchpad
+}
+
+IFS=$'\t' read -r dd_ws focused_ws dd_focused < <(where)
+case "${dd_ws:--}" in
+  -) launch ;;
+  "?") hide ;;                        # no jq: plain toggle
+  "$focused_ws")                      # shown here: hide it if it has focus, else focus it
+    if [ "$dd_focused" = true ]; then hide; else i3-msg -q "$CRIT focus" >/dev/null 2>&1; fi ;;
+  *) show ;;                          # in the scratchpad, or shown on another monitor
+esac
+exit 0

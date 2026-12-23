@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# spark-mark: vim-style marks for windows.
+#   set   Super+m then a letter       (like m{a-z})   one-key prompt → mark --add X
+#   goto  Super+' then a letter       (like '{a-z})   rofi list of marks with window titles
+#   swap  Super+Shift+m then a letter                 one-key prompt → swap container with mark X
+#   apply set|swap KEY                                (the prompt calls this with the key)
+# The prompt is rofi in the menu family (config/rofi/mark.rasi); i3-input only without rofi.
+SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
+# shellcheck source=../lib/spark.sh
+. "$SPARK/lib/spark.sh"
+set -u -o pipefail
+
+usage() { echo "usage: spark-mark set|goto|swap"; }
+
+FONT="pango:JetBrainsMono Nerd Font Medium 11"
+
+ask() {  # ask set|swap PROMPT HINT [GLYPH] → one key, then `apply set|swap KEY`
+  # rofi with mark.rasi: the keys a-z and 0-9 are the rows of a hidden list, and with prefix
+  # matching and -auto-select the first key press leaves one row, which rofi returns at
+  # once. Esc and Ctrl+[ cancel (rofi's kb-cancel); any other key leaves no row and does
+  # nothing. The footer lists the marks already in use. timeout: as below.
+  local t key used opts=()
+  if have rofi; then
+    for t in "$HOME/.config/rofi/mark.rasi" "$SPARK/config/rofi/mark.rasi"; do
+      [ -r "$t" ] && { opts+=(-theme "$t"); break; }
+    done
+    # One quoted string per -theme-str: rofi 1.7.5 would merge two on one line.
+    [ -n "${4:-}" ] && opts+=(-theme-str "textbox-prompt-icon { content: \"$4\"; }")
+    used=$(i3-msg -t get_marks 2>/dev/null |
+      jq -r '[.[] | select(test("^[A-Za-z0-9]$"))] | sort | join(" ")' 2>/dev/null)
+    key=$(printf '%s\n' {a..z} {0..9} | timeout 30 rofi -dmenu -p "$2" -matching prefix -auto-select \
+      -no-custom -kb-mode-next '' -kb-mode-previous '' "${opts[@]}" \
+      -mesg "<b>a–z</b> $3  ·  <b>esc</b> cancel${used:+  ·  in use: <b>$used</b>}" 2>/dev/null) || return 0
+    apply "$1" "$key"
+    return 0
+  fi
+  have i3-input || { spark_notify "i3-input is missing" "Install it with: sudo apt install i3-wm"; return 1; }
+  # i3-input cancels only on the real Escape: Ctrl+[ (vim's Esc everywhere else here)
+  # arrives as the key "[", so the key goes through `apply`, which treats anything but a
+  # letter or digit as a cancel. The quotes keep the shell from reading the key as syntax;
+  # the path has none, because i3 ends an exec that starts with a quote at the next one.
+  # timeout: a prompt left open would hold the keyboard grab, and the idle lock could not
+  # lock the screen.
+  timeout 30 i3-input -F "exec --no-startup-id $SPARK/bin/spark-mark apply $1 \"%s\"" \
+    -l 1 -P "$2: " -f "$FONT" >/dev/null 2>&1
+  return 0
+}
+
+apply() {  # apply set|swap KEY → mark the focused window KEY, or swap it with mark KEY
+  local what="${1:-}" key="${2:-}"
+  [[ "$key" =~ ^[A-Za-z0-9]$ ]] || return 0      # Ctrl+[, Tab, a symbol: cancelled
+  case "$what" in
+    set) i3-msg -q "mark --add $key" >/dev/null 2>&1 ;;
+    swap)
+      if ! i3-msg -q "swap container with mark $key" >/dev/null 2>&1; then
+        spark_notify -u low -i bookmark-new "No mark $key" "Super+M then $key marks a window first."
+      fi ;;
+  esac
+  return 0
+}
+
+pango() {  # pango TEXT → escaped for rofi -markup-rows
+  # Quoted replacements: bash 5.2's patsub_replacement would expand a bare & to the match.
+  local s="${1//&/"&amp;"}"
+  s="${s//</"&lt;"}"
+  printf '%s' "${s//>/"&gt;"}"
+}
+
+regex_quote() {  # regex_quote TEXT → TEXT as a literal PCRE inside an i3 "..." criterion
+  printf '%s' "$1" | sed -e 's/[][\\.^$*+?(){}|/]/\\&/g' -e 's/"/\\"/g'
+}
+
+goto() {
+  local marks=() spaces=() titles=() icons=() rows=() mark ws class title args=() keys=() n=0 i=0 mw=1 ww=1 choice rc
+  have jq || { spark_notify "jq is missing" "Install it with: sudo apt install jq"; return 1; }
+  have rofi || { spark_notify "rofi is missing" "Install it with: sudo apt install rofi"; return 1; }
+  spark_theme_load "$THEME" 2>/dev/null || true
+
+  # One line per mark: mark, workspace, class, title (marks starting with _ are internal).
+  while IFS=$'\t' read -r mark ws class title; do
+    [ -n "$mark" ] || continue
+    [ "$ws" = "__i3_scratch" ] && ws=scratchpad
+    marks+=("$mark"); spaces+=("$ws"); titles+=("${title:-${class:-container}}")
+    icons+=("${class,,}")                  # icon themes name app icons after the class
+    [ ${#mark} -gt "$mw" ] && mw=${#mark}
+    [ ${#ws} -gt "$ww" ] && ww=${#ws}
+  done < <(i3-msg -t get_tree 2>/dev/null | jq -r '
+      [ .. | objects | select(.type == "workspace") | . as $ws
+        | .. | objects | select((.marks // []) | length > 0) | . as $c
+        | $c.marks[] | select(startswith("_") | not)
+        | [., $ws.name, ($c.window_properties.class // ""), ($c.window_properties.title // $c.name // "")] ]
+      | sort_by(.[0]) | .[] | @tsv' 2>/dev/null)
+
+  if [ ${#marks[@]} -eq 0 ]; then
+    # Still take the keyboard, like vim's 'a with no mark a: the letter typed next must not
+    # land in the focused window. Any letter or digit closes the empty menu, as Esc does.
+    spark_notify -u low -i bookmark-new "No marks yet" "Super+M then a letter marks the focused window."
+    local theme_args=() menu
+    for menu in "$HOME/.config/rofi/menu.rasi" "$SPARK/config/rofi/menu.rasi"; do
+      if [ -r "$menu" ]; then theme_args=(-theme "$menu"); break; fi
+    done
+    # (rofi -dmenu closes at once on empty input, so one row that cannot be picked)
+    printf 'No marks yet\0nonselectable\x1ftrue\n' |
+      timeout 30 rofi -dmenu -p mark -no-custom "${theme_args[@]}" \
+        -kb-mode-next '' -kb-mode-previous '' \
+        -kb-cancel "Escape,Control+g,Control+bracketleft,$(printf '%s,' {a..z} {0..9} | sed 's/,$//')" \
+        -theme-str 'window { width: 640px; } textbox-prompt-icon { content: "󰃀"; }' \
+        -mesg "<b>Super+M</b> then a letter marks a window  ·  <b>esc</b> closes" >/dev/null 2>&1
+    return 0
+  fi
+
+  # Aligned columns (the menu font is monospace): mark in the accent, the workspace in the
+  # secondary tone (72 % of the row's colour, above 4.5:1 on every theme), then the title.
+  for i in "${!marks[@]}"; do
+    printf -v mark '%-*s' "$mw" "${marks[i]}"
+    printf -v ws '%-*s' "$ww" "${spaces[i]}"
+    rows+=("<span weight=\"bold\" foreground=\"${T_accent:-#bb9af7}\">$(pango "$mark")</span>  <span alpha=\"72%\">$(pango "$ws")</span>  $(pango "${titles[i]}")")
+  done
+
+  # Each single-letter (or digit) mark also becomes a rofi hotkey, so Super+' a jumps straight
+  # to mark a, like vim's 'a. rofi has 19 custom keys; any further marks are picked with ⏎.
+  for i in "${!marks[@]}"; do
+    if [[ "${marks[i]}" =~ ^[a-z0-9]$ ]] && [ "$n" -lt 19 ]; then
+      n=$((n + 1))
+      args+=(-kb-custom-"$n" "${marks[i]}")
+      keys[n]=$i
+    fi
+  done
+  # rofi row options ride after a NUL, which a bash string cannot hold: printf writes it.
+  menu_rows() {
+    local r
+    for r in "${!rows[@]}"; do
+      if [ -n "${icons[r]}" ]; then printf '%s\0icon\x1f%s\n' "${rows[r]}" "${icons[r]}"
+      else printf '%s\n' "${rows[r]}"; fi
+    done
+  }
+  local theme
+  for theme in "$HOME/.config/rofi/menu.rasi" "$SPARK/config/rofi/menu.rasi"; do
+    if [ -r "$theme" ]; then
+      # menu.rasi is narrow; window titles need room. Bookmark glyph for the prompt.
+      args+=(-theme "$theme"
+             -theme-str 'window { width: 640px; } textbox-prompt-icon { content: "󰃀"; }')
+      break
+    fi
+  done
+
+  # -kb-mode-*: in a single-page menu rofi treats Ctrl+h/l (config.rasi) as cancel; make them inert.
+  # No -auto-select: with a single mark it would jump before the letter is typed, and the
+  # letter would then land in the window it jumped to (each mark's letter is a hotkey anyway).
+  choice=$(rofi -dmenu -i -p mark -markup-rows -no-custom -format i \
+    -kb-mode-next '' -kb-mode-previous '' \
+    -mesg "<b>a–z</b> jump straight there  ·  <b>⏎</b> jump  ·  <b>esc</b> cancel" \
+    "${args[@]}" < <(menu_rows))
+  rc=$?
+  case "$rc" in
+    0) [[ "$choice" =~ ^[0-9]+$ ]] || return 0; i=$choice ;;
+    1[0-9]|2[0-8]) i=${keys[rc - 9]:-}; [ -n "$i" ] || return 0 ;;
+    *) return 0 ;;                     # cancelled
+  esac
+  mark="${marks[i]}"
+  i3-msg -q "[con_mark=\"^$(regex_quote "$mark")\$\"] focus" >/dev/null 2>&1 ||
+    spark_notify -u low "Mark $(pango "$mark") is gone" "Its window was closed."
+}
+
+case "${1:-}" in
+  set)  ask set mark 'marks this window' ;;
+  goto) goto ;;
+  swap) ask swap 'swap with' 'swaps with it' $'\U000f04e1' ;;   # nf-md-swap_horizontal
+  apply) apply "${2:-}" "${3:-}" ;;
+  -h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

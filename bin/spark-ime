@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+# spark-ime: ibus input methods for the i3 session (Super+Space switches EN ↔ your second
+# input source).
+#
+#   start    start ibus-daemon (once), then select the first engine
+#   toggle   switch to the next engine, restore the Caps mapping (an engine switch resets
+#            XKB options) and refresh the bar's ime module
+#   status   one short token for polybar: EN, あ, IR, DE, ...; nothing when ibus is not running
+#   engines  print the engines Super+Space cycles through
+#
+# The engines are IME_ENGINES from spark.conf. With IME_ENGINES=auto (the default) they are
+# GNOME's input sources, read (never written) with gsettings: ('xkb', 'ir') is ibus's
+# xkb:ir::fas, ('ibus', 'mozc-jp') is mozc-jp. A keyboard layout other than US keeps US as
+# the first XKB group, with the layout's own group locked: i3 reads its key bindings in
+# the first group, so Super+H, Super+1, ... keep working while you type Persian, say.
+#
+# Without ibus everything stays quiet: status prints nothing, start does nothing, and
+# toggle explains once per login what is missing.
+
+SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
+# shellcheck source=../lib/spark.sh
+. "$SPARK/lib/spark.sh"
+set -u -o pipefail
+
+# ibus's XKB engines (xkb:LAYOUT:VARIANT:LANG); the tests point SPARK_IBUS_SIMPLE_XML at a fixture
+SIMPLE_XML=${SPARK_IBUS_SIMPLE_XML:-/usr/share/ibus/component/simple.xml}
+
+usage() {
+  echo "usage: spark-ime [status | toggle | start | engines] [--force]"
+  echo "  toggle cycles IME_ENGINES from spark.conf (now: $IME_ENGINES; auto = GNOME's input sources)"
+  echo "  --force acts even when i3 does not run this display (e.g. GNOME runs it)"
+}
+
+foreign_desktop() {  # true when i3 does not run this display (GNOME runs its own ibus there)
+  ! spark_on_i3
+}
+
+notify_once() {  # notify_once KEY SUMMARY BODY → at most once per login
+  local mark="$SPARK_RUN/ime-told-$1"
+  [ -e "$mark" ] && return 0
+  : >"$mark"
+  spark_notify -u low -i input-keyboard "$2" "$3"
+}
+
+engine() {  # the current ibus engine, or nothing
+  timeout 2 ibus engine 2>/dev/null
+}
+
+ibus_ready() {  # the daemon answers (with an engine, or "No engine is set.")
+  local out
+  out=$(LC_ALL=C timeout 2 ibus engine 2>&1) && return 0
+  [[ "$out" == *"No engine is set"* ]]
+}
+
+wait_ready() {  # wait_ready SECONDS
+  local i
+  for ((i = 0; i < $1 * 5; i++)); do
+    ibus_ready && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+start_daemon() {  # true if ibus-daemon runs afterwards; its output goes to $SPARK_STATE/ibus.log
+  have ibus-daemon || return 1
+  spark_running ibus-daemon && return 0
+  local log="$SPARK_STATE/ibus.log"
+  { : >>"$log"; } 2>/dev/null || log=/dev/null   # an unopenable log must not stop ibus
+  # -d daemonize, -r replace a stale one, -x XIM for older X apps, -R restart crashed parts
+  if ! ibus-daemon -drxR >>"$log" 2>&1 </dev/null; then
+    spark_log "ibus-daemon -drxR failed; see $SPARK_STATE/ibus.log"
+    return 1
+  fi
+  : >"$SPARK_RUN/ibus-started"   # spark-session stops it at logout (it would outlive X)
+  return 0
+}
+
+label() {  # label ENGINE → EN | あ | the layout or engine id, upper-cased, 3 letters at most
+  local e="$1" s
+  case "$e" in
+    '') return 0 ;;
+    xkb:us|xkb:us:*) echo EN; return 0 ;;
+    *mozc*|*anthy*|*kkc*) echo あ; return 0 ;;
+    xkb:*) s=${e#xkb:}; s=${s%%:*} ;;              # xkb:de::ger → DE
+    m17n:*|table:*) s=${e#*:}; s=${s%%:*} ;;       # m17n:hi:itrans → HI
+    *) s=${e%%[:-]*}; s=${s#lib} ;;                # libpinyin → PIN, hangul → HAN
+  esac
+  s=${s^^}
+  printf '%s\n' "${s:0:3}"
+}
+
+# --- the engines ----------------------------------------------------------------------------
+xkb_engine() {  # xkb_engine LAYOUT VARIANT → ibus's engine for that XKB layout (ir → xkb:ir::fas)
+  local want="xkb:$1:$2:" name
+  name=$(grep -oE '<name>xkb:[^<]*</name>' "$SIMPLE_XML" 2>/dev/null | sed -e 's/<[^>]*>//g' |
+         awk -v w="$want" 'index($0, w) == 1 { print; exit }')
+  if [ -z "$name" ] && spark_running ibus-daemon; then   # no simple.xml: ask the daemon
+    name=$(timeout 3 ibus list-engine 2>/dev/null | awk -v w="$want" '
+             { for (i = 1; i <= NF; i++) if (index($i, w) == 1) { print $i; exit } }')
+  fi
+  [ -n "$name" ] && printf '%s\n' "$name"
+}
+
+gnome_sources() {  # GNOME's input sources as ibus engines, one per line (gsettings, read only)
+  local raw kind id layout variant
+  have gsettings || return 0
+  raw=$(timeout 3 gsettings get org.gnome.desktop.input-sources sources 2>/dev/null) || return 0
+  # e.g. [('xkb', 'us'), ('xkb', 'ir'), ('ibus', 'mozc-jp')]; a variant reads 'de+nodeadkeys'
+  while read -r kind id; do
+    case "$kind" in
+      ibus) printf '%s\n' "$id" ;;
+      xkb)
+        layout=${id%%+*}
+        variant=""
+        [ "$layout" = "$id" ] || variant=${id#*+}
+        xkb_engine "$layout" "$variant" || spark_log "spark-ime: no ibus engine for GNOME's input source $id"
+        ;;
+    esac
+  done < <(grep -oE "\('[a-z]+', *'[^']*'\)" <<<"$raw" | sed -E "s/^\('([a-z]+)', *'([^']*)'\)$/\1 \2/")
+}
+
+engines() {  # the engines Super+Space cycles through, one per line
+  local list=$IME_ENGINES
+  if [ "${list:-auto}" = auto ]; then
+    list=$(gnome_sources)
+    [ -n "$list" ] || list=xkb:us::eng
+  fi
+  tr -s '[:blank:]' '\n' <<<"$list" | sed '/^$/d'
+}
+
+# --- the keymap after a switch --------------------------------------------------------------
+xkb_group() {  # xkb_group N → lock XKB group N (0 = the first) on this display
+  /usr/bin/python3 -I - "$1" <<'PY' >/dev/null 2>&1
+import ctypes, sys
+x11 = ctypes.CDLL("libX11.so.6")
+x11.XOpenDisplay.restype = ctypes.c_void_p
+dpy = x11.XOpenDisplay(None)
+if not dpy:
+    sys.exit(1)
+ok = x11.XkbLockGroup(ctypes.c_void_p(dpy), 0x100, int(sys.argv[1]))   # XkbUseCoreKbd
+x11.XCloseDisplay(ctypes.c_void_p(dpy))
+sys.exit(0 if ok else 1)
+PY
+}
+
+xkb_layouts() { setxkbmap -query 2>/dev/null | awk '$1 == "layout:" { print $2 }'; }
+
+applied() {  # applied ENGINE → the keymap, the Caps mapping and the bar, once ibus is on ENGINE
+  # ibus's panel gives a layout other than US the first XKB group ("ir,us"), but i3 reads
+  # its key bindings in the first group: Super+H, Super+1, ... would do nothing. So wait
+  # for the panel's layout, then put US first and lock the layout's own group instead.
+  local rest=${1#xkb:} layout=us variant="" now group=0 i
+  case "$1" in
+    xkb:?*) layout=${rest%%:*}; rest=${rest#*:}; variant=${rest%%:*} ;;
+  esac
+  now=$(xkb_layouts)
+  if [ "$layout" != us ] && have setxkbmap; then
+    for ((i = 0; i < 15; i++)); do
+      [ "${now%%,*}" = "$layout" ] && break
+      sleep 0.1
+      now=$(xkb_layouts)
+    done
+    if setxkbmap -layout "us,$layout" -variant ",$variant"; then
+      now="us,$layout" group=1
+    else
+      spark_log "spark-ime: setxkbmap -layout us,$layout -variant ,$variant failed"
+    fi
+  fi
+  "$SPARK/bin/spark-input" caps-reapply
+  # with two groups, type in the engine's: the second for that layout, else US
+  if [[ "$now" == *,* ]]; then xkb_group "$group"; fi
+  spark_polybar_hook ime
+}
+
+FORCE=0
+[[ " $* " == *" --force "* ]] && FORCE=1
+
+case "${1:-status}" in
+  -h|--help)
+    usage
+    ;;
+
+  status)
+    if have ibus && spark_running ibus-daemon; then
+      label "$(engine)"
+    fi
+    ;;
+
+  engines)
+    engines
+    ;;
+
+  start)
+    if [ "$FORCE" = 0 ] && foreign_desktop; then
+      echo "spark-ime: i3 does not run this display (XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-unset}), and its desktop runs its own ibus; nothing started" >&2
+      exit 1
+    fi
+    spark_running ibus-daemon && exit 0
+    start_daemon || exit 0
+    # Once ibus answers: begin in the first engine (English), put the Caps mapping back
+    # (ibus's panel re-sets the XKB layout and options) and refresh the bar.
+    (
+      wait_ready 10 || exit 0
+      sleep 0.5   # let the ibus panel finish its own start-up engine switch first
+      first=$(engines | head -n1)
+      if [ -n "$first" ] && timeout 3 ibus engine "$first" >/dev/null 2>&1; then
+        applied "$first"
+      else
+        applied "$(engine)"
+      fi
+    ) >/dev/null 2>&1 </dev/null &
+    ;;
+
+  toggle)
+    if [ "$FORCE" = 0 ] && foreign_desktop; then
+      echo "spark-ime: i3 does not run this display (XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-unset}), and its desktop switches input methods itself" >&2
+      exit 1
+    fi
+    if ! have ibus || ! have ibus-daemon; then
+      notify_once missing "Input method unavailable" \
+        "ibus is not installed, so there is nothing to switch (apt install ibus ibus-mozc)."
+      exit 0
+    fi
+    if ! spark_running ibus-daemon; then
+      if ! start_daemon || ! wait_ready 5; then
+        notify_once nostart "Input method unavailable" "ibus-daemon did not start; see $SPARK_STATE/ibus.log"
+        exit 0
+      fi
+    fi
+    mapfile -t list < <(engines)
+    [ "${#list[@]}" -gt 0 ] || exit 0
+    current=$(engine)
+    next=${list[0]}
+    for i in "${!list[@]}"; do
+      if [ "${list[$i]}" = "$current" ]; then
+        next=${list[$(( (i + 1) % ${#list[@]} ))]}
+        break
+      fi
+    done
+    if ! timeout 3 ibus engine "$next" >/dev/null 2>&1; then
+      notify_once "bad-$next" "Input method" "ibus has no engine '$next' (IME_ENGINES in spark.conf; auto reads GNOME's input sources)."
+      next=$current
+    elif [[ "$next" == *mozc* ]] &&
+         ! grep -qsE '^[[:space:]]*active_on_launch:[[:space:]]*[Tt]rue' \
+           "${XDG_CONFIG_HOME:-$HOME/.config}/mozc/ibus_config.textproto"; then
+      # mozc's default: it starts in direct (latin) input, and the keys that switch it on
+      # (Hankaku/Zenkaku, Henkan) are not on a US keyboard. Read only: the file is yours.
+      notify_once mozc-direct "あ: mozc starts in direct input" \
+        "Typing stays latin until mozc is switched on (its tray icon). To start in hiragana, set active_on_launch: True in ~/.config/mozc/ibus_config.textproto, then run: ibus write-cache; ibus restart (GNOME uses that file too)."
+    fi
+    applied "$next"
+    ;;
+
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

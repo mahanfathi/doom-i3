@@ -1,0 +1,431 @@
+#!/usr/bin/env bash
+# spark-compositor: picom on or off, and its animations.
+#
+# The vendored picom v13 (vendor/bin/picom, built by vendor/build.sh) runs whenever it works
+# here: rounded corners, large soft shadows, the accent glow around the focused window,
+# frosted blur and animations. Its config is config/picom/picom.conf (rendered from
+# templates/picom.conf by spark-theme), whose rules @include "animations.conf". picom
+# resolves that name next to the config it was started with, so it is started with a
+# runtime config in $SPARK_RUN that includes the themed file, beside a stub animations.conf
+# that includes config/picom/animations.conf when ANIMATIONS=on and nothing when it is off.
+# picom watches all of these files and reloads by itself when one of them changes.
+#
+# Without a usable v13 (its libraries are missing until ./setup-system.sh ran, or it fails
+# to start) the apt picom 10 runs config/picom/picom-legacy.conf: the calm v1 look.
+# Start-up is bounded (a picom stuck in its GL set-up must not hold up the session), and
+# for a minute after each start a small watcher checks that picom is still alive: a v13
+# that dies in that minute is not used again in this login (the apt picom takes over, and
+# the bar is rebuilt); an apt picom that dies too leaves the compositor off. `on` tries
+# v13 again. Super+Shift+Escape (`off`) needs no menu, for a screen picom left black.
+#
+# COMPOSITOR=on|off in spark.conf is the saved choice. on/off/toggle relaunch polybar,
+# whose floating look (BAR_GAP) depends on whether picom runs.
+# SPARK_TEST_PICOM_BACKEND=xrender|glx overrides picom's backend (the Xvfb test harness).
+SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
+# shellcheck source=../lib/spark.sh
+. "$SPARK/lib/spark.sh"
+set -u -o pipefail
+
+usage() {
+  cat <<'EOF'
+usage: spark-compositor toggle|on|off|status|reload|start|animations [on|off|toggle]
+
+  on | off | toggle    start or stop picom, save COMPOSITOR in spark.conf, relaunch the bar
+  status               one line, e.g. "on v13 (vendored) animations=on",
+                       "on v10 (apt) animations=unsupported" or "off"
+  reload               rebuild the runtime config and make picom re-read it (after a theme
+                       change); swaps the apt picom for v13 once v13 became usable
+  animations [on|off|toggle]
+                       save ANIMATIONS in spark.conf and apply it at once (no argument:
+                       print the saved value)
+  start                session start (spark-autostart): start picom if COMPOSITOR=on and it
+                       is not running, quietly, without touching spark.conf or the bar
+  --force              act even when i3 does not run this display (GNOME runs it)
+
+picom v13 (vendor/bin/picom) runs config/picom/picom.conf + animations.conf; without it the
+apt picom runs config/picom/picom-legacy.conf. Log: ~/.local/state/spark-desktop/picom.log
+EOF
+}
+
+LOG="$SPARK_STATE/picom.log"
+STARTED="$SPARK_RUN/picom.started"    # "PID KIND" of the picom we started (KIND v13|apt)
+WATCH_S=60                            # a picom that dies this soon after its start crashed
+RUNCONF="$SPARK_RUN/picom.conf"        # what picom v13 is started with
+RUNANIM="$SPARK_RUN/animations.conf"   # the stub its rules include (ANIMATIONS on|off)
+LOADED="$SPARK_RUN/picom.loaded"       # picom's X connection at its last load (and its mtime)
+WROTE=0                                # set by put() when it changed a file
+
+pick() {  # pick NAME → ~/.config/picom/NAME (normally a link into the repo), else the repo copy
+  local f="${XDG_CONFIG_HOME:-$HOME/.config}/picom/$1"
+  [ -r "$f" ] || f="$SPARK/config/picom/$1"
+  [ -r "$f" ] || return 1
+  printf '%s\n' "$f"
+}
+
+anim_wanted() {  # anim_wanted → on|off as saved in spark.conf (anything but "off" is on)
+  if [ "${ANIMATIONS:-on}" = off ]; then echo off; else echo on; fi
+}
+
+pid_of_picom() {  # the first live picom of this user (an unreaped zombie does not count)
+  spark_pgrep -x -r D,I,R,S,T,t,W picom 2>/dev/null | head -n1
+}
+
+running() { [ -n "$(pid_of_picom)" ]; }
+
+running_vendored() {  # true when the running picom is vendor/bin/picom
+  local pid exe
+  pid=$(pid_of_picom)
+  [ -n "$pid" ] || return 1
+  exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null) || return 1
+  [ "$exe" = "$(readlink -f "$SPARK/vendor/bin/picom" 2>/dev/null)" ]
+}
+
+wait_until() {  # wait_until running|stopped → poll for up to 3 s
+  local _
+  for _ in $(seq 30); do
+    if [ "$1" = running ]; then running && return 0; else running || return 0; fi
+    sleep 0.1
+  done
+  return 1
+}
+
+rotate_log() {  # keep picom.log under ~512 KB
+  local size
+  size=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+  [ "$size" -gt 524288 ] && mv -f "$LOG" "$LOG.1" 2>/dev/null
+  return 0
+}
+
+quote() {  # quote PATH → PATH as the body of a libconfig string (\ and " escaped)
+  local s="${1//\\/\\\\}"
+  printf '%s' "${s//\"/\\\"}"
+}
+
+put() {  # put FILE TEXT → replace FILE only when TEXT differs (sets WROTE=1): every write
+  # wakes picom's file watcher, which resets the whole compositor
+  local file="$1" text="$2" tmp
+  [ -f "$file" ] && [ "$(cat "$file" 2>/dev/null)" = "$text" ] && return 0
+  tmp=$(mktemp "$file.XXXXXX") || return 1
+  if printf '%s\n' "$text" >"$tmp" && mv -f "$tmp" "$file"; then
+    WROTE=1
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+# A reset (SIGUSR1, or picom's own file watcher noticing a rewritten config file) tears
+# the whole compositor down and builds it again, and every window replays its entrance. A
+# theme change rewrites the themed config, which picom watches, so it resets by itself
+# around the time spark-theme calls `reload`; a SIGUSR1 on top would replay it all twice.
+# Every reset opens a new X connection, so picom's socket tells whether one happened.
+picom_conn() {  # picom_conn PID → picom's sockets (its X connection), a new one per reset
+  local f
+  for f in /proc/"$1"/fd/*; do readlink "$f"; done 2>/dev/null | grep '^socket:' | sort | paste -sd, -
+}
+
+remember() {  # remember PID → note picom's connection now that it has (re)loaded
+  picom_conn "$1" >"$LOADED" 2>/dev/null
+}
+
+rewritten() {  # true if a file picom watches was written after its last recorded load
+  local f
+  [ -e "$LOADED" ] || return 1
+  for f in "$RUNCONF" "$RUNANIM" "$(pick picom.conf)" "$(pick animations.conf)"; do
+    [ -n "$f" ] && [ "$f" -nt "$LOADED" ] && return 0
+  done
+  return 1
+}
+
+reset_seen() {  # reset_seen PID CONN → true once picom left connection CONN (it reset), ≤ 1.5 s
+  local _ now
+  for _ in $(seq 15); do
+    now=$(picom_conn "$1")
+    [ -n "$now" ] && [ "$now" != "$2" ] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+reset_once() {  # reset_once PID CONN → make picom re-read its config unless it already did
+  # (CONN: its connection before our change); then remember what it loaded
+  reset_seen "$1" "$2" || { kill -USR1 "$1" 2>/dev/null; reset_seen "$1" "$2"; }
+  remember "$1"
+}
+
+write_runtime() {  # (re)build $RUNCONF and $RUNANIM; fails when the themed config is missing
+  local base="" anim stub
+  base=$(pick picom.conf)
+  if [ -z "$base" ] && [ -r "$SPARK/templates/picom.conf" ] && [ -x "$SPARK/bin/spark-theme" ]; then
+    # An updated repo that was never rendered since: render once, as install.sh does.
+    spark_log "config/picom/picom.conf is missing: running spark-theme render"
+    "$SPARK/bin/spark-theme" render >/dev/null 2>&1 8>&-
+    base=$(pick picom.conf)
+  fi
+  [ -n "$base" ] || return 1
+  if [ "$(anim_wanted)" = on ] && anim=$(pick animations.conf); then
+    stub="# Generated by spark-compositor: ANIMATIONS=on. Do not edit.
+@include \"$(quote "$anim")\""
+  else
+    stub="# Generated by spark-compositor: ANIMATIONS=off (no motion, windows only fade). Do not edit."
+  fi
+  put "$RUNANIM" "$stub" || return 1
+  put "$RUNCONF" "# Generated by spark-compositor (rebuilt at every start and reload). Do not edit.
+# picom v13 reads this file. It pulls in the themed config below, whose rules
+# @include \"animations.conf\": picom resolves that name next to this file, i.e. to the
+# stub $RUNANIM, which follows ANIMATIONS in spark.conf.
+@include \"$(quote "$base")\""
+}
+
+launch() {  # launch BINARY CONFIG → picom, daemonised (-b returns once it is initialised)
+  local args=()
+  if [ -n "${SPARK_TEST_PICOM_BACKEND:-}" ]; then
+    args=(--backend "$SPARK_TEST_PICOM_BACKEND")
+    # On Xvfb, xrender with damage tracking repaints stale buffers (windows come out
+    # blank), and it cannot do the dual_kawase blur (a warning in the log): full redraws
+    # and no blur there.
+    [ "$SPARK_TEST_PICOM_BACKEND" = xrender ] && args+=(--no-use-damage --blur-method none)
+  fi
+  rotate_log
+  printf '\n%s ---- %s --config %s %s\n' "$(date '+%F %T')" "$1" "$2" "${args[*]}" >>"$LOG" 2>/dev/null
+  # -b closes picom's stdio after start-up, so its later warnings need --log-file. -b also
+  # waits until picom has initialised: bounded, so a set-up that hangs (GL on a busy GPU)
+  # fails over instead of holding up the session (and the bar, notifications, idle lock).
+  # 8>&-: the daemon must not keep this script's lock.
+  local rc
+  # shellcheck disable=SC2094  # both only append to the log; nothing reads it here
+  timeout -k 2 15 "$1" --config "$2" --log-file "$LOG" "${args[@]}" -b >>"$LOG" 2>&1 </dev/null 8>&-
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    [ "$rc" = 124 ] && printf '%s ---- no start-up within 15 s: stopped\n' "$(date '+%F %T')" >>"$LOG" 2>/dev/null
+    return 1
+  fi
+  wait_until running
+}
+
+crashed() {  # crashed v13|apt → it died right after a start in this login (see watch_start)
+  [ -e "$SPARK_RUN/picom-$1.crashed" ]
+}
+
+started() {  # started KIND → note the picom we just started, and watch it for a while
+  local pid
+  pid=$(pid_of_picom)
+  [ -n "$pid" ] || return 0
+  printf '%s %s\n' "$pid" "$1" >"$STARTED" 2>/dev/null
+  setsid -f "$SPARK/bin/spark-compositor" watch "$pid" "$1" >/dev/null 2>&1 </dev/null 8>&-
+}
+
+start_picom() {  # start_picom → 0 once a picom runs: v13 if it works, else the apt one
+  # (2 = no picom installed at all)
+  local v13 legacy
+  running && return 0
+  if [ -z "${DISPLAY:-}" ]; then
+    echo "spark-compositor: no X display (DISPLAY is not set)" >&2
+    return 1
+  fi
+  if crashed v13; then
+    spark_log "picom v13 crashed earlier in this login; using the apt picom (spark-compositor on retries v13)"
+  elif v13=$(spark_vendor_bin picom) && write_runtime; then
+    if launch "$v13" "$RUNCONF"; then
+      remember "$(pid_of_picom)"
+      started v13
+      return 0
+    fi
+    spark_log "picom v13 did not start (see picom.log); trying the apt picom"
+    spark_pkill picom 2>/dev/null   # a half-started one must not block the fallback
+    wait_until stopped || { spark_pkill -KILL picom 2>/dev/null; wait_until stopped; }
+  fi
+  have picom || return 2
+  crashed apt && return 1
+  legacy=$(pick picom-legacy.conf) || legacy=/dev/null   # /dev/null: picom's own defaults
+  launch picom "$legacy" || return 1
+  started apt
+}
+
+stop_picom() {
+  rm -f "$STARTED"                  # stopped on purpose: the watcher must not call it a crash
+  running || return 0
+  spark_pkill picom
+  if ! wait_until stopped; then
+    spark_pkill -KILL picom
+    wait_until stopped
+  fi
+}
+
+watch_start() {  # watch_start PID KIND → (detached) did the picom we started die within WATCH_S s?
+  local pid="$1" kind="$2" i rec="" body
+  for ((i = 0; i < WATCH_S; i++)); do
+    sleep 1
+    [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = picom ] && continue
+    read -r rec _ <"$STARTED" 2>/dev/null
+    [ "$rec" = "$pid" ] || exit 0                 # stopped or replaced on purpose
+    have xset && ! timeout 3 xset q >/dev/null 2>&1 && exit 0   # the X server went away
+    rm -f "$STARTED"
+    : >"$SPARK_RUN/picom-$kind.crashed"
+    lock
+    if [ "$kind" = v13 ]; then
+      spark_log "picom v13 stopped ${i}s after starting; not using it again in this login"
+      if start_picom; then body="Using the apt picom (no animations). spark-compositor on tries v13 again."
+      else body="The compositor is off."; fi
+    else
+      spark_log "picom stopped ${i}s after starting; leaving the compositor off"
+      body="The compositor is off; spark-compositor on tries again."
+    fi
+    relaunch_bar                                  # islands need a compositor, the solid bar not
+    spark_notify -u normal -i video-display "picom stopped right after starting" \
+      "$body Details in ~/.local/state/spark-desktop/picom.log"
+    exit 0
+  done
+}
+
+relaunch_bar() {
+  [ -x "$SPARK/config/polybar/launch.sh" ] || return 0
+  setsid -f "$SPARK/config/polybar/launch.sh" >/dev/null 2>&1 </dev/null 8>&-
+}
+
+describe() {  # describe → a notification body for the current state
+  if ! running; then
+    echo "Plain windows, no compositing."
+  elif ! running_vendored; then
+    echo "Rounded corners, shadows and blur (picom 10; ./setup-system.sh adds animations)."
+  elif [ "$(anim_wanted)" = on ]; then
+    echo "Rounded corners, shadows, focus glow, blur and animations."
+  else
+    echo "Rounded corners, shadows, focus glow and blur; animations off."
+  fi
+}
+
+apply() {  # apply on|off → start or stop, persist COMPOSITOR, relaunch the bar
+  local rc=0
+  if [ "$1" = on ]; then
+    rm -f "$SPARK_RUN"/picom-*.crashed          # asked for by hand: give each picom another go
+    start_picom || rc=$?
+    if [ "$rc" -ne 0 ]; then                      # COMPOSITOR stays as it was
+      if [ "$rc" = 2 ]; then
+        spark_notify -i dialog-warning "picom is not installed" "Install it with: sudo apt install picom"
+      else
+        spark_notify -u critical -i dialog-error "picom did not start" "Details in ~/.local/state/spark-desktop/picom.log"
+      fi
+      return 1
+    fi
+  else
+    stop_picom
+  fi
+  spark_conf_set COMPOSITOR "$1"
+  relaunch_bar
+  spark_notify -u low -t 2000 -i video-display "Compositor $1" "$(describe)"
+}
+
+reload() {  # rebuild the runtime config and make the running picom re-read it (once)
+  local pid conn0="" cur
+  pid=$(pid_of_picom)
+  [ -n "$pid" ] || return 0                       # nothing runs, nothing to reload
+  if running_vendored; then
+    conn0=$(cat "$LOADED" 2>/dev/null)
+    cur=$(picom_conn "$pid")
+    WROTE=0
+    write_runtime || spark_log "reload: no themed picom.conf; picom keeps its current config"
+    if [ "$WROTE" = 0 ] && rewritten && [ -n "$conn0" ] && [ "$cur" != "$conn0" ]; then
+      remember "$pid"           # a theme render rewrote its config and its watcher has reset it
+    elif [ "$WROTE" = 1 ] || rewritten; then
+      reset_once "$pid" "$cur"  # rewritten: wait for its watcher to reset it (else SIGUSR1)
+    else
+      kill -USR1 "$pid" 2>/dev/null               # nothing rewritten: re-read on request
+      reset_seen "$pid" "$cur"
+      remember "$pid"
+    fi
+  elif ! crashed v13 && spark_vendor_bin picom >/dev/null; then
+    stop_picom                                    # the apt picom runs, but v13 works now
+    start_picom
+  else
+    kill -USR1 "$pid" 2>/dev/null                 # the apt picom re-reads picom-legacy.conf
+  fi
+}
+
+animations() {  # animations [on|off|toggle]
+  local want body pid cur
+  case "${1:-}" in
+    "") anim_wanted; return 0 ;;
+    on|off) want="$1" ;;
+    toggle) if [ "$(anim_wanted)" = on ]; then want=off; else want=on; fi ;;
+    *) usage >&2; return 2 ;;
+  esac
+  spark_conf_set ANIMATIONS "$want"
+  if [ "$want" = on ]; then
+    body="Windows open, close and move with short animations."
+  else
+    body="No motion: windows only fade quickly."
+  fi
+  if running_vendored; then
+    pid=$(pid_of_picom)
+    cur=$(picom_conn "$pid")
+    WROTE=0
+    write_runtime
+    # picom's file watcher reloads it when the stub changes (a SIGUSR1 if it did not)
+    [ "$WROTE" = 1 ] && reset_once "$pid" "$cur"
+  elif running; then
+    body="Saved. Animations need picom v13: run ./setup-system.sh, then spark-compositor reload."
+  else
+    body="Saved; it applies when the compositor is on."
+  fi
+  spark_notify -u low -t 2000 -i video-display "Animations $want" "$body"
+}
+
+status() {
+  local pid exe ver anim=off
+  pid=$(pid_of_picom)
+  if [ -z "$pid" ]; then
+    echo off
+  elif running_vendored; then
+    grep -q '^@include' "$RUNANIM" 2>/dev/null && anim=on
+    ver=$("$SPARK/vendor/bin/picom" --version 2>/dev/null | awk '{ print $1; exit }')
+    echo "on ${ver:-v13} (vendored) animations=$anim"
+  else
+    exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null)
+    ver=$("${exe:-picom}" --version 2>/dev/null | awk '{ print $1; exit }')
+    echo "on ${ver:-picom} (apt) animations=unsupported"
+  fi
+}
+
+lock() {  # one state change at a time (spark-autostart and a palette toggle can overlap)
+  exec 8>"$SPARK_RUN/compositor.lock" || return 0
+  flock -w 10 8 || true
+}
+
+FORCE=0
+ARGS=()
+for a in "$@"; do
+  case "$a" in --force) FORCE=1 ;; *) ARGS+=("$a") ;; esac
+done
+set -- "${ARGS[@]}"
+
+case "${1:-}" in
+  on|off|toggle|reload|start)
+    # From a GNOME terminal this would start picom and the bar on top of GNOME (mutter
+    # composites already) and save COMPOSITOR for the i3 session: refuse, change nothing.
+    # The X server says whose display it is (spark_on_i3). `off` is the way out of a frozen
+    # screen, so an X server that does not answer counts as i3's there.
+    if [ "$FORCE" = 0 ]; then
+      spark_on_i3
+      case "$?:$1" in
+        0:*|2:off) ;;
+        *) echo "spark-compositor: i3 does not run this display (XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-unset}); nothing changed (--force to override)" >&2
+           exit 1 ;;
+      esac
+    fi ;;
+esac
+
+case "${1:-}" in
+  status) status ;;
+  on|off) lock; apply "$1" ;;
+  toggle) lock; if running; then apply off; else apply on; fi ;;
+  reload) lock; reload ;;
+  start)
+    lock
+    [ "$COMPOSITOR" = on ] || exit 0
+    start_picom || { spark_log "picom did not start (see picom.log)"; exit 1; } ;;
+  animations) lock; animations "${2:-}" ;;
+  watch) [[ "${2:-}" =~ ^[0-9]+$ ]] && watch_start "$2" "${3:-v13}" ;;   # internal (started)
+  -h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

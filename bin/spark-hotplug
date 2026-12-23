@@ -1,0 +1,252 @@
+#!/usr/bin/python3
+"""spark-hotplug: follow monitors (and keyboards and mice) being plugged in or out.
+
+usage: spark-hotplug [--status] [-h]
+
+A small python3-xlib daemon that spark-autostart starts once per session (single
+instance). It selects RandR screen-change and output-change events on the root window.
+1.5 s after the last event of a burst it reads which outputs are connected (and their
+preferred size) and, if that changed, runs `spark-display auto --quiet`. Layout changes
+alone change nothing there, so a layout arranged by hand with arandr stays put, and the
+events from spark-display's own xrandr call cannot start a loop.
+
+It also listens for XInput 2 hierarchy events. When a keyboard or mouse appears (a
+Bluetooth mouse reconnecting, a USB keyboard plugged in) it runs `spark-input apply` 1 s
+later, because new devices start with X's defaults: no natural scrolling, the default
+repeat rate and no Caps Lock mapping.
+
+Logs to ~/.local/state/spark-desktop/hotplug.log and exits quietly when X goes away.
+
+  --status   print the connected outputs as RandR reports them, then exit
+"""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import select
+import signal
+import subprocess
+import sys
+import time
+
+SPARK = os.environ.get("SPARK_HOME") or os.path.expanduser("~/spark-desktop")
+sys.path.insert(0, os.path.join(SPARK, "lib"))
+import sparklib  # noqa: E402
+
+try:
+    from Xlib import display as xdisplay
+    from Xlib import error as xerror
+    from Xlib.ext import randr, xinput
+except ImportError:  # python3-xlib missing: say so once, then stay out of the way
+    xdisplay = None
+
+DISPLAY_DEBOUNCE = 1.5   # monitors: a plug or unplug arrives as a burst of RandR events
+INPUT_DEBOUNCE = 1.0     # devices: added + enabled (+ attached) come as separate events
+GENERIC_EVENT = 35       # X protocol code that carries XI2 events
+LOG = sparklib.STATE / "hotplug.log"
+
+
+def log(msg: str) -> None:
+    line = f"{time.strftime('%F %T')} [{os.getpid()}] {msg}\n"
+    try:
+        if LOG.exists() and LOG.stat().st_size > 512 * 1024:
+            LOG.replace(LOG.with_name("hotplug.log.1"))
+        with open(LOG, "a") as fh:
+            fh.write(line)
+    except OSError:
+        pass
+    if sys.stderr.isatty():
+        sys.stderr.write(line)
+
+
+def single_instance():
+    """Hold an exclusive lock for our lifetime; None if another copy already has it."""
+    try:
+        fh = open(sparklib.RUN / "hotplug.lock", "a")  # noqa: SIM115 (kept open on purpose)
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return None
+    return fh
+
+
+def fmt(outputs: dict[str, tuple[int, int]]) -> str:
+    return ", ".join(f"{n} {w}x{h}" for n, (w, h) in sorted(outputs.items())) or "none"
+
+
+class Hotplug:
+    def __init__(self, disp) -> None:
+        self.d = disp
+        self.root = disp.screen().root
+        self.rr_base = None   # first event code of RANDR
+        self.xi_major = None  # major opcode of XInputExtension (XI2 events carry it)
+        self.display_due: float | None = None
+        self.input_due: float | None = None
+        self.known: dict[str, tuple[int, int]] = {}
+
+        if disp.has_extension("RANDR"):
+            self.rr_base = disp.query_extension("RANDR").first_event
+            self.root.xrandr_select_input(randr.RRScreenChangeNotifyMask | randr.RROutputChangeNotifyMask)
+        if disp.has_extension("XInputExtension"):
+            try:
+                # XI2 events are only delivered to clients that announced XI2 support first.
+                if disp.xinput_query_version().major_version >= 2:
+                    self.root.xinput_select_events([(xinput.AllDevices, xinput.HierarchyChangedMask)])
+                    self.xi_major = disp.query_extension("XInputExtension").major_opcode
+            except xerror.XError as exc:
+                log(f"XInput 2 unavailable ({exc}); not following keyboards and mice")
+        disp.sync()
+
+    # --- what is plugged in ----------------------------------------------------------------
+    def connected(self) -> dict[str, tuple[int, int]]:
+        """Connected output name -> preferred mode size (first mode if none is preferred).
+
+        Uses GetScreenResources, which re-probes the outputs (as `xrandr --query` does), so
+        a monitor the driver has not announced yet is still seen. Mode sizes, not mode
+        ids, so a probe that recreates identical modes does not count as a change."""
+        out: dict[str, tuple[int, int]] = {}
+        res = self.root.xrandr_get_screen_resources()
+        sizes = {m.id: (m.width, m.height) for m in res.modes}
+        for oid in res.outputs:
+            try:
+                info = self.d.xrandr_get_output_info(oid, res.config_timestamp)
+            except xerror.XError:
+                continue  # output vanished between the two requests (MST unplug)
+            if info.connection != randr.Connected:
+                continue
+            name = info.name if isinstance(info.name, str) else bytes(info.name).decode(errors="replace")
+            first = info.modes[0] if info.modes else None
+            out[name] = sizes.get(first, (0, 0))
+        return out
+
+    def device_names(self, ids: list[int]) -> list[str]:
+        names = []
+        for i in ids:
+            try:
+                names.append(f"{self.d.xinput_query_device(i).devices[0].name} (id {i})")
+            except (xerror.XError, IndexError, AttributeError):
+                names.append(f"id {i}")
+        return names
+
+    # --- events ----------------------------------------------------------------------------
+    def handle(self, ev) -> None:
+        etype = ev.type & 0x7F  # high bit = sent with SendEvent
+        now = time.monotonic()
+        if self.rr_base is not None and etype in (self.rr_base + randr.RRScreenChangeNotify,
+                                                   self.rr_base + randr.RRNotify):
+            self.display_due = now + DISPLAY_DEBOUNCE
+        elif (etype == GENERIC_EVENT and self.xi_major is not None
+              and getattr(ev, "extension", None) == self.xi_major
+              and getattr(ev, "evtype", None) == xinput.HierarchyChanged):
+            wanted = xinput.SlaveAdded | xinput.DeviceEnabled
+            slaves = (xinput.SlavePointer, xinput.SlaveKeyboard, xinput.FloatingSlave)
+            added = [i.deviceid for i in getattr(ev.data, "info", [])
+                     if i.flags & wanted and i.type in slaves]
+            if added:
+                log("input device added: " + ", ".join(self.device_names(added)))
+                self.input_due = now + INPUT_DEBOUNCE
+
+    def run_tool(self, name: str, *args: str) -> None:
+        path = os.path.join(SPARK, "bin", name)
+        if not os.access(path, os.X_OK):
+            log(f"{name} is missing or not executable; skipped")
+            return
+        log(f"running {name} {' '.join(args)}")
+        try:
+            out = open(LOG, "a")  # noqa: SIM115 (closed below)
+        except OSError:
+            out = open(os.devnull, "w")  # noqa: SIM115 (an unwritable log must not stop the tool)
+        try:
+            res = subprocess.run([path, *args], stdin=subprocess.DEVNULL, stdout=out,
+                                 stderr=out, timeout=120, check=False)
+            if res.returncode:
+                log(f"{name} exited with status {res.returncode}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log(f"{name} failed: {exc}")
+        finally:
+            out.close()
+
+    def check_display(self) -> None:
+        try:
+            now = self.connected()
+        except xerror.XError as exc:
+            log(f"could not read outputs: {exc}")
+            return
+        if now == self.known:
+            # a layout change (ours, arandr's, ...), not a plug or unplug: leave it alone
+            log("RandR change with the same monitors connected: nothing to do")
+            return
+        log(f"monitors: {fmt(self.known)} -> {fmt(now)}")
+        self.known = now
+        self.run_tool("spark-display", "auto", "--quiet")
+
+    def loop(self) -> None:
+        self.known = self.connected()
+        what = [w for w, on in (("monitors", self.rr_base is not None),
+                                ("keyboards and mice", self.xi_major is not None)) if on]
+        log(f"watching {' and '.join(what)}; connected now: {fmt(self.known)}")
+        while True:
+            # Xlib may already hold events read along with a reply, so drain before select().
+            while self.d.pending_events():
+                self.handle(self.d.next_event())
+            now = time.monotonic()
+            if self.display_due is not None and now >= self.display_due:
+                self.display_due = None
+                self.check_display()
+                continue  # spark-display's own xrandr call queues events: read them first
+            if self.input_due is not None and now >= self.input_due:
+                self.input_due = None
+                self.run_tool("spark-input", "apply")
+                continue
+            dues = [t for t in (self.display_due, self.input_due) if t is not None]
+            select.select([self.d], [], [], max(0.0, min(dues) - now) if dues else None)
+
+
+def main(argv: list[str]) -> int:
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    if argv and argv[0] != "--status":
+        print("usage: spark-hotplug [--status]  (-h for help)", file=sys.stderr)
+        return 2
+    if xdisplay is None:
+        log("python3-xlib is not installed (apt install python3-xlib); hotplug disabled")
+        return 1
+    status_only = argv[:1] == ["--status"]
+    lock = None if status_only else single_instance()
+    if not status_only and lock is None:
+        return 0  # another spark-hotplug is already watching this session
+
+    def stop(signum, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        disp = xdisplay.Display()
+    except (xerror.DisplayError, OSError) as exc:
+        log(f"cannot open the X display ({exc}); exiting")
+        return 1
+    try:
+        hp = Hotplug(disp)
+        if hp.rr_base is None and hp.xi_major is None:
+            log("neither RandR nor XInput 2 on this X server; nothing to watch")
+            return 0
+        if status_only:
+            for name, (w, h) in sorted(hp.connected().items()):
+                print(f"{name}\tconnected\t{w}x{h}")
+            return 0
+        hp.loop()
+    except xerror.ConnectionClosedError:
+        log("X connection closed; exiting")  # end of the session
+    except (xerror.XError, OSError) as exc:
+        log(f"X error, exiting: {exc}")
+        return 1
+    finally:
+        if lock is not None:
+            lock.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

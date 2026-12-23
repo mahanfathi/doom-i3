@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# spark-session: the "Spark i3" X session (GDM → /usr/local/bin/spark-i3-session → here).
+#
+# Sets up the environment, hands it to D-Bus and systemd, starts spark-i3-session.target,
+# runs i3, and tidies up when i3 exits. Every step is optional: whatever is missing or
+# fails, i3 still starts, because a login that never comes up is the worst outcome.
+# Log: ~/.local/state/spark-desktop/session.log (the previous login's is session.log.1),
+# i3's own output: i3.log next to it.
+
+case "${1:-}" in
+  -h|--help)
+    echo "usage: spark-session   (the X session entry: GDM → spark-i3-session → spark-session → i3)"
+    echo "logs: \${XDG_STATE_HOME:-~/.local/state}/spark-desktop/session.log and i3.log"
+    exit 0
+    ;;
+esac
+
+SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
+# A broken or half-copied checkout still gets a usable desktop: plain i3.
+# shellcheck source=../lib/spark.sh
+if [ ! -r "$SPARK/lib/spark.sh" ] || ! . "$SPARK/lib/spark.sh" || ! command -v have >/dev/null 2>&1; then
+  exec i3
+fi
+
+# This is a login session, not a command: refuse to start a second desktop on a display
+# that already has a window manager (for example when run by mistake inside GNOME).
+wm_alive() {  # EWMH: the root property names a window that must still exist
+  local wid
+  wid=$(timeout 5 xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | awk '/window id/ { print $NF }')
+  [ -n "$wid" ] && timeout 5 xprop -id "$wid" _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1
+}
+if [ -n "${DISPLAY:-}" ] && have xprop && wm_alive; then
+  echo "spark-session: $DISPLAY already has a window manager; spark-session only runs as a login session" >&2
+  exit 1
+fi
+
+LOG="$SPARK_STATE/session.log"
+I3LOG="$SPARK_STATE/i3.log"
+for f in "$LOG" "$I3LOG"; do
+  [ -f "$f" ] && mv -f "$f" "$f.1" 2>/dev/null
+done
+# A redirect that cannot open its file skips the command: with an unwritable state dir
+# (or a full disk) log to /dev/null rather than lose the steps themselves.
+{ : >>"$LOG"; } 2>/dev/null || LOG=/dev/null
+{ : >>"$I3LOG"; } 2>/dev/null || I3LOG=/dev/null
+slog() { printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG"; } 2>/dev/null
+quiet() { "$@" >>"$LOG" 2>&1; }   # run a command with its output in the log
+
+slog "spark-session $$ starting on DISPLAY=${DISPLAY:-unset} from $SPARK"
+
+# --- environment (only these are logged: no env dumps, they may hold secrets) ---------------
+export SPARK_SESSION=1
+export XDG_CURRENT_DESKTOP=i3 XDG_SESSION_DESKTOP=i3 DESKTOP_SESSION=i3
+export TERMINAL="${TERMINAL_CMD:-alacritty}"
+export _JAVA_AWT_WM_NONREPARENTING=1   # Java GUIs draw blank windows under non-reparenting WMs
+case ":$PATH:" in
+  *":$SPARK/bin:"*) ;;
+  *) export PATH="$SPARK/bin:$PATH" ;;
+esac
+slog "set SPARK_SESSION=1 XDG_CURRENT_DESKTOP=i3 XDG_SESSION_DESKTOP=i3 DESKTOP_SESSION=i3 TERMINAL=$TERMINAL _JAVA_AWT_WM_NONREPARENTING=1; PATH starts with $SPARK/bin"
+
+ime_vars=()
+if have ibus-daemon; then
+  export GTK_IM_MODULE=ibus QT_IM_MODULE=ibus XMODIFIERS=@im=ibus SDL_IM_MODULE=ibus
+  ime_vars=(GTK_IM_MODULE QT_IM_MODULE XMODIFIERS SDL_IM_MODULE)
+  slog "set GTK_IM_MODULE=ibus QT_IM_MODULE=ibus XMODIFIERS=@im=ibus SDL_IM_MODULE=ibus"
+else
+  slog "ibus-daemon not installed: no input-method variables"
+fi
+cursor_vars=()
+if [ -d /usr/share/icons/Yaru/cursors ]; then
+  # Same cursor as GNOME for apps that read only the environment (and for i3 itself).
+  export XCURSOR_THEME=Yaru XCURSOR_SIZE=24
+  cursor_vars=(XCURSOR_THEME XCURSOR_SIZE)
+  slog "set XCURSOR_THEME=Yaru XCURSOR_SIZE=24"
+fi
+
+# X resources before i3 starts: i3 reads Xft.dpi and the cursor theme only at start-up.
+if [ -n "${DISPLAY:-}" ] && have xrdb; then
+  for f in "$SPARK/config/xresources/Xresources" "$SPARK/config/xresources/colors"; do
+    [ -r "$f" ] && { quiet xrdb -nocpp -merge "$f" || slog "xrdb could not merge $f"; }
+  done
+fi
+
+# Per-login state from an earlier session (the user runtime dir outlives logouts when an
+# SSH session is open): autostart markers, display hook state, caps override, one-time hints.
+rm -f "$SPARK_RUN"/started-* "$SPARK_RUN"/display.sig "$SPARK_RUN"/display.fail \
+      "$SPARK_RUN"/display.noprimary "$SPARK_RUN"/caps "$SPARK_RUN"/ime-told-* 2>/dev/null
+
+# --- D-Bus and systemd ----------------------------------------------------------------------
+# Display, session and IME variables only: never PATH (the venv-first login PATH must not
+# leak into every user service).
+vars=(DISPLAY XAUTHORITY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP DESKTOP_SESSION
+      SPARK_SESSION "${ime_vars[@]}" "${cursor_vars[@]}")
+if have dbus-update-activation-environment; then
+  if quiet timeout 10 dbus-update-activation-environment --systemd "${vars[@]}"; then
+    slog "exported to D-Bus and systemd --user: ${vars[*]}"
+  else
+    slog "dbus-update-activation-environment failed; portals and D-Bus apps may not find the display"
+  fi
+elif have systemctl; then
+  quiet timeout 10 systemctl --user import-environment "${vars[@]}" &&
+    slog "exported to systemd --user: ${vars[*]}"
+fi
+
+target=0
+if have systemctl; then
+  # i3 is X11 only; a WAYLAND_DISPLAY left by an earlier login would mislead GTK apps.
+  quiet timeout 10 systemctl --user unset-environment WAYLAND_DISPLAY
+  # Portals started by an earlier GNOME login still use GNOME's backends; stopped, they
+  # come back on demand with this session's environment (i3-portals.conf).
+  quiet timeout 15 systemctl --user stop xdg-desktop-portal.service \
+    xdg-desktop-portal-gnome.service xdg-desktop-portal-gtk.service
+  # --no-block: services bound to graphical-session.target start alongside i3, not before it.
+  if quiet timeout 10 systemctl --user --no-block start spark-i3-session.target; then
+    target=1
+    slog "started spark-i3-session.target"
+  else
+    slog "could not start spark-i3-session.target (not installed? run install.sh)"
+  fi
+fi
+
+# --- the power button -----------------------------------------------------------------------
+# logind powers the machine off at once on the power key (HandlePowerKey=poweroff). GNOME
+# blocks that and asks first; so does this session: it holds a block inhibitor while it
+# runs, and i3 binds XF86PowerOff to spark-power, which asks with "No" preselected. The
+# inhibitor goes when this script ends, even by SIGKILL (tail --pid watches it).
+INHIBIT=""
+if have systemd-inhibit; then
+  systemd-inhibit --what=handle-power-key --who="Spark i3" --why="The power button asks first" \
+    --mode=block tail --pid="$$" -f /dev/null >>"$LOG" 2>&1 </dev/null &
+  INHIBIT=$!
+  slog "power button: asked logind to leave it to i3 (systemd-inhibit pid $INHIBIT)"
+fi
+
+# --- i3 -------------------------------------------------------------------------------------
+I3PID=""
+STOPPING=0
+RC=0
+RUNTIME=0
+# GDM ends the session with a signal: pass it on to i3 and still clean up afterwards.
+trap 'STOPPING=1; slog "termination signal: stopping i3"; [ -n "$I3PID" ] && kill -TERM "$I3PID" 2>/dev/null' TERM HUP INT
+
+run_i3() {  # run_i3 [ARGS...] → run i3 (not exec, so we can clean up), set RC and RUNTIME
+  local start=$SECONDS
+  i3 "$@" >>"$I3LOG" 2>&1 &
+  I3PID=$!
+  slog "i3 started (pid $I3PID${1:+, args: $*})"
+  wait "$I3PID"
+  RC=$?
+  while kill -0 "$I3PID" 2>/dev/null; do   # wait was cut short by a signal: i3 is still ending
+    wait "$I3PID"
+    RC=$?
+  done
+  RUNTIME=$((SECONDS - start))
+  slog "i3 exited with status $RC after ${RUNTIME}s"
+}
+
+if ! have i3; then
+  slog "i3 is not installed (run setup-system.sh); nothing to start"
+  RC=1
+else
+  run_i3
+  # i3 dying at once (a broken config.d include, a missing library, ...) would bounce
+  # the user straight back to the login screen: give them the stock config once instead.
+  if [ "$RC" -ne 0 ] && [ "$RUNTIME" -lt 10 ] && [ "$STOPPING" = 0 ] && [ -r /etc/i3/config ]; then
+    slog "i3 failed straight away; starting it once more with /etc/i3/config (see $I3LOG)"
+    run_i3 -c /etc/i3/config
+  fi
+fi
+
+# --- clean up -------------------------------------------------------------------------------
+# The power button is logind's again (GNOME takes it over at its next login).
+[ -n "$INHIBIT" ] && kill "$INHIBIT" 2>/dev/null
+if [ "$target" = 1 ]; then
+  quiet timeout 20 systemctl --user stop spark-i3-session.target ||
+    slog "could not stop spark-i3-session.target"
+fi
+if have systemctl; then
+  # The user manager outlives this login (SSH sessions keep it): do not leave it pointing
+  # at a display that is gone.
+  quiet timeout 10 systemctl --user unset-environment "${vars[@]}"
+fi
+if [ -e "$SPARK_RUN/ibus-started" ]; then
+  # ibus-daemon does not exit with X; the next login (GNOME or i3) starts its own.
+  spark_pkill ibus-daemon 2>/dev/null
+  rm -f "$SPARK_RUN/ibus-started"
+fi
+slog "session ended (i3 status $RC)"
+exit "$RC"

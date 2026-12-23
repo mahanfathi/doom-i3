@@ -1,0 +1,12 @@
+# GDM session entry for spark-desktop ("Spark i3" under the gear on the login screen).
+# setup-system.sh installs it to /usr/share/xsessions/spark-i3.desktop. GDM runs Exec
+# through /etc/gdm3/Xsession, which sources ~/.profile and ~/.xprofile first.
+[Desktop Entry]
+Name=Spark i3
+Comment=i3 tiling desktop from ~/spark-desktop
+Exec=/usr/local/bin/spark-i3-session
+TryExec=/usr/local/bin/spark-i3-session
+Type=Application
+DesktopNames=i3
+X-LightDM-DesktopName=i3
+Keywords=tiling;wm;windowmanager;window;manager;i3;spark;

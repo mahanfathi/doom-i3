@@ -1,0 +1,378 @@
+" spark-desktop vimrc: a calm, modern baseline for vim 9. No plugins, no plugin manager,
+" no network; it adds about 3 ms to vim's own start (6 on the Spark's little cores).
+"
+" install.sh links this file as ~/.vimrc when you have none (a ~/.vimrc of your own is
+" never replaced). To use it from your own ~/.vimrc, put this line at its top:
+"     source ~/spark-desktop/config/vim/vimrc
+" Your own settings go in ~/.vimrc.local, which is sourced last.
+"
+"   colours   `colorscheme spark` follows the desktop theme: `spark-theme render` writes
+"             config/vim/colors/spark.vim from templates/vim-colors.vim, and running vims
+"             pick a theme change up within two seconds. Truecolor where the terminal has
+"             it (alacritty, tmux under alacritty), else the 16 themed ANSI colours.
+"   leader    Space. The mappings are on the Super+/ cheatsheet (cheatsheets/vim.tsv).
+"   state     undo history, swap, backup, viminfo, netrw history and zg's word list in
+"             ~/.local/state/vim
+"   options   g:spark_glyphs = 0       plain status line (no Nerd Font glyphs)
+"             g:spark_yank_flash = 0   no flash on the yanked text
+"             set termguicolors        in ~/.vimrc.local, for a truecolor terminal that
+"                                      does not announce itself in $COLORTERM
+
+" ── Base ────────────────────────────────────────────────────────────────────────
+unlet! skip_defaults_vim
+source $VIMRUNTIME/defaults.vim
+set encoding=utf-8
+scriptencoding utf-8
+
+" This file's folder (config/vim, also through the ~/.vimrc link) holds colors/spark.vim.
+let s:dir = fnamemodify(resolve(expand('<sfile>:p')), ':h')
+if index(split(&runtimepath, ','), s:dir) < 0
+  let &runtimepath .= ',' . escape(s:dir, '\,')
+endif
+
+" ── State: never in the repo or in ~/.vim ──────────────────────────────────────
+let s:state = (empty($XDG_STATE_HOME) ? expand('~/.local/state') : $XDG_STATE_HOME) . '/vim'
+for [s:sub, s:opt] in [['undo', 'undodir'], ['swap', 'directory'], ['backup', 'backupdir']]
+  if !isdirectory(s:state . '/' . s:sub)
+    silent! call mkdir(s:state . '/' . s:sub, 'p', 0700)
+  endif
+  if isdirectory(s:state . '/' . s:sub)
+    " a trailing // names swap and backup files after the full path, as undo files are
+    execute 'let &' . s:opt . ' = escape(s:state . "/" . s:sub, "\\,")' . (s:sub ==# 'undo' ? '' : ' . "//"')
+  endif
+endfor
+unlet s:sub s:opt
+" zg's word list. Left to itself vim would make config/vim/spell/ in the repo (the first
+" writable folder in 'runtimepath'), and it creates only a spell folder it picked itself.
+if !isdirectory(s:state . '/spell')
+  silent! call mkdir(s:state . '/spell', 'p', 0700)
+endif
+if isdirectory(s:state . '/spell')
+  let &spellfile = escape(s:state . '/spell/en.utf-8.add', '\,')
+endif
+set undofile
+if isdirectory(s:state)
+  let &viminfofile = s:state . '/viminfo'
+  let g:netrw_home = s:state
+  " The first time, copy ~/.viminfo (which stays put): vim reads 'viminfofile' after this
+  " file, so the history, v:oldfiles and every file's marks carry over.
+  if !filereadable(&viminfofile) && filereadable(expand('~/.viminfo'))
+    silent! call writefile(readfile(expand('~/.viminfo'), 'b'), &viminfofile, 'b')
+    silent! call setfperm(&viminfofile, 'rw-------')
+  endif
+endif
+
+" ── Options ─────────────────────────────────────────────────────────────────────
+set number relativenumber      " the line's own number, relative ones around it
+set cursorline                 " (only in the focused window: see the autocommands)
+set signcolumn=yes             " a steady left edge
+set scrolloff=6 sidescrolloff=8
+set incsearch hlsearch ignorecase smartcase
+set splitright splitbelow      " :vsplit opens right, :split below (like Super+V / Super+S)
+set hidden                     " switch buffers without saving first
+set wildmenu wildoptions=pum pumheight=14
+set history=1000
+set laststatus=2 noshowmode    " the status line shows the mode
+set autoindent breakindent linebreak
+set virtualedit=block          " a Ctrl-V block can reach past the line ends
+set nojoinspaces formatoptions+=j
+set belloff=all
+set diffopt+=algorithm:histogram,indent-heuristic
+set list
+let &listchars = 'tab:› ,trail:·,nbsp:␣,extends:›,precedes:‹'
+let &fillchars = 'vert:│,fold: ,eob: ,diff:╱,foldopen:▾,foldclose:▸,foldsep:│'
+
+" ── Colours ─────────────────────────────────────────────────────────────────────
+" 24-bit colour when the terminal says it has it. tmux (TERM tmux-*/screen-*) passes it on
+" (config/tmux/spark-theme.conf turns that on for alacritty), but vim needs the codes.
+if has('termguicolors') && !has('gui_running')
+      \ && ($COLORTERM =~# '^\%(truecolor\|24bit\)$' || &term =~# '^\%(alacritty\|xterm-kitty\|wezterm\|xterm-ghostty\)\|-direct$')
+  if &term =~# '^\%(screen\|tmux\)'
+    let &t_8f = "\<Esc>[38;2;%lu;%lu;%lum"
+    let &t_8b = "\<Esc>[48;2;%lu;%lu;%lum"
+  endif
+  set termguicolors
+endif
+
+" A bar cursor in insert mode and an underline in replace mode, as in zsh's vi mode.
+if &term =~# '^\%(xterm\|alacritty\|tmux\|screen\|rxvt\|wezterm\)'
+  let &t_SI = "\<Esc>[6 q"
+  let &t_SR = "\<Esc>[4 q"
+  let &t_EI = "\<Esc>[2 q"
+endif
+
+let s:scheme = s:dir . '/colors/spark.vim'
+let s:fallback = ''              " the stand-in scheme while colors/spark.vim is missing
+if !exists('g:colors_name')
+  try
+    colorscheme spark
+  catch
+    let s:fallback = 'habamax'
+    silent! colorscheme habamax
+  endtry
+endif
+
+" ── Status line and tab line ──────────────────────────────────────────────────
+" Pills like the desktop bar's: the mode in its colour, the file on an island, the
+" position on another; other windows get a quiet line. The Spark* groups come from the
+" colorscheme. Under any other scheme they fall back to the status line's groups and
+" the pills to plain text.
+let s:modes = {
+      \ 'n': ['NORMAL', 'N'], 'i': ['INSERT', 'I'], 'R': ['REPLACE', 'R'],
+      \ 'v': ['VISUAL', 'V'], 'V': ['V-LINE', 'V'], "\<C-v>": ['V-BLOCK', 'V'],
+      \ 's': ['SELECT', 'V'], 'S': ['S-LINE', 'V'], "\<C-s>": ['S-BLOCK', 'V'],
+      \ 'c': ['COMMAND', 'C'], 't': ['TERMINAL', 'T'], 'r': ['PROMPT', 'N'],
+      \ '!': ['SHELL', 'C'],
+      \ }
+
+function! s:glyphs() abort
+  " (gvim draws them only with a Nerd Font as its 'guifont')
+  if get(g:, 'spark_glyphs', 1) && get(g:, 'colors_name', '') ==# 'spark'
+        \ && (!has('gui_running') || &guifont =~? 'nerd')
+    " the round caps U+E0B6/U+E0B4, then md-lock and md-record (as code points: Private
+    " Use characters do not survive every editor)
+    return {'l': nr2char(0xe0b6), 'r': nr2char(0xe0b4), 'mod': nr2char(0x25cf),
+          \ 'ro': nr2char(0xf033e), 'rec': nr2char(0xf044a)}
+  endif
+  return {'l': ' ', 'r': ' ', 'mod': '+', 'ro': '[RO]', 'rec': 'REC'}
+endfunction
+
+function! s:links() abort
+  for [l:group, l:base] in [['SparkStl', 'StatusLine'], ['SparkStlNC', 'StatusLineNC'],
+        \ ['SparkFile', 'StatusLine'], ['SparkFileDim', 'StatusLine'],
+        \ ['SparkFileMod', 'StatusLine'], ['SparkFileCap', 'StatusLine'],
+        \ ['SparkInfo', 'StatusLine'], ['SparkPos', 'StatusLine'], ['SparkPosDim', 'StatusLine'],
+        \ ['SparkPosCap', 'StatusLine'], ['SparkRec', 'StatusLine'], ['SparkTab', 'TabLine'],
+        \ ['SparkTabSel', 'TabLineSel'], ['SparkTabSelCap', 'TabLine'],
+        \ ['SparkTabFill', 'TabLineFill'], ['SparkYank', 'IncSearch']]
+        \ + map(['N', 'I', 'V', 'R', 'C', 'T'], {_, m -> ['SparkMode' . m, 'StatusLine']})
+        \ + map(['N', 'I', 'V', 'R', 'C', 'T'], {_, m -> ['SparkMode' . m . 'Cap', 'StatusLine']})
+    execute 'highlight default link' l:group l:base
+  endfor
+  let s:g = s:glyphs()
+endfunction
+call s:links()
+
+" A pill: TEXT on the fill of GROUP between round caps in that fill
+function! s:pill(group, text) abort
+  return '%#' . a:group . 'Cap#' . s:g.l . '%#' . a:group . '#' . a:text
+        \ . '%#' . a:group . 'Cap#' . s:g.r
+endfunction
+
+function! s:esc(text) abort
+  return substitute(a:text, '%', '%%', 'g')
+endfunction
+
+function! SparkStatusline() abort
+  let l:winid = get(g:, 'statusline_winid', win_getid())
+  let l:buf = winbufnr(l:winid)
+  let l:bt = getbufvar(l:buf, '&buftype')
+  let l:path = bufname(l:buf)
+  let l:head = ''
+  if l:path ==# ''
+    let l:tail = l:bt ==# 'quickfix' ? '[Quickfix]' : '[No Name]'
+  else
+    if l:bt ==# ''
+      let l:path = fnamemodify(l:path, ':~:.')      " relative to the cwd, else to ~
+    endif
+    let l:tail = fnamemodify(l:path, ':t')
+    if l:tail ==# ''                                 " a folder (netrw)
+      let l:tail = fnamemodify(l:path, ':h:t') . '/'
+    elseif l:bt ==# '' && l:tail !=# l:path
+      let l:head = fnamemodify(l:path, ':h') . '/'
+    endif
+  endif
+  " a terminal is always "modified" and never "modifiable": no flags there
+  let l:term = l:bt ==# 'terminal'
+  let l:mod = !l:term && getbufvar(l:buf, '&modified')
+  if l:winid != win_getid()
+    return '%#SparkStlNC#   ' . s:esc(l:tail) . (l:mod ? ' ' . s:g.mod : '') . '%=%l:%v   '
+  endif
+
+  let [l:label, l:m] = get(s:modes, mode(), ['NORMAL', 'N'])
+  let l:rec = reg_recording()
+  let l:ro = !l:term && (getbufvar(l:buf, '&readonly') || !getbufvar(l:buf, '&modifiable'))
+  let l:info = [getbufvar(l:buf, '&filetype')]
+  let l:enc = getbufvar(l:buf, '&fileencoding')
+  let l:info += [l:enc ==# 'utf-8' ? '' : l:enc]
+  let l:info += [getbufvar(l:buf, '&fileformat') ==# 'unix' ? '' : getbufvar(l:buf, '&fileformat')]
+  let l:info = join(filter(l:info, 'v:val !=# ""'), ' · ')
+  " A narrow window gives up, in turn: the file type, the folders (shortened, then gone),
+  " the mode's name (to its first letter) and the position. The name stays.
+  let l:pos = 9 + len(line('.')) + max([2, len(virtcol('.'))])
+  let l:need = 12 + strdisplaywidth(l:label . l:head . l:tail) + l:pos
+        \ + (l:info ==# '' ? 0 : strdisplaywidth(l:info) + 2) + (l:rec ==# '' ? 0 : 6)
+        \ + (l:mod ? 2 : 0) + (l:ro ? 1 + strdisplaywidth(s:g.ro) : 0)
+  let l:room = winwidth(0)
+  if l:need > l:room && l:info !=# ''
+    let l:need -= strdisplaywidth(l:info) + 2
+    let l:info = ''
+  endif
+  if l:need > l:room && l:head !=# ''
+    let l:short = pathshorten(l:head)
+    let l:need -= strdisplaywidth(l:head) - strdisplaywidth(l:short)
+    let l:head = l:short
+    if l:need > l:room
+      let l:need -= strdisplaywidth(l:head)
+      let l:head = ''
+    endif
+  endif
+  if l:need > l:room
+    let l:need -= strlen(l:label) - 1
+    let l:label = l:label[0]
+  endif
+
+  let l:s = '%#SparkStl# ' . s:pill('SparkMode' . l:m, ' ' . l:label . ' ')
+  if l:rec !=# ''
+    let l:s .= '%#SparkRec#  ' . s:g.rec . ' @' . l:rec
+  endif
+  let l:flags = l:mod ? ' %#SparkFileMod#' . s:g.mod : ''
+  let l:flags .= l:ro ? ' %#SparkFileDim#' . s:g.ro : ''
+  let l:s .= '%#SparkStl#  %<' . s:pill('SparkFile', ' %#SparkFileDim#' . s:esc(l:head)
+        \ . '%#SparkFile#' . s:esc(l:tail) . l:flags . '%#SparkFile# ')
+  let l:s .= '%#SparkStl#%=' . (l:info ==# '' ? '' : '%#SparkInfo#' . l:info . '  ')
+  if l:need > l:room
+    return l:s . '%#SparkStl# '
+  endif
+  return l:s . s:pill('SparkPos', ' %l:%-2v %#SparkPosDim#%P ') . '%#SparkStl# '
+endfunction
+
+" Tabs like the bar's workspaces: the current one an accent pill, the others plain, with
+" blank caps so the row never shifts.
+function! SparkTabline() abort
+  let l:s = '%#SparkTabFill# '
+  for l:n in range(1, tabpagenr('$'))
+    let l:bufs = tabpagebuflist(l:n)
+    let l:name = fnamemodify(bufname(l:bufs[tabpagewinnr(l:n) - 1]), ':t')
+    let l:name = l:name ==# '' ? '[No Name]' : s:esc(l:name)
+    let l:mod = len(filter(copy(l:bufs), 'getbufvar(v:val, "&modified")')) ? ' ' . s:g.mod : ''
+    let l:label = ' ' . l:n . ' ' . l:name . l:mod . ' '
+    if l:n == tabpagenr()
+      let l:s .= '%' . l:n . 'T' . s:pill('SparkTabSel', l:label)
+    else
+      let l:s .= '%' . l:n . 'T%#SparkTab# ' . l:label . ' '
+    endif
+  endfor
+  return l:s . '%#SparkTabFill#%T'
+endfunction
+
+set statusline=%!SparkStatusline()
+set tabline=%!SparkTabline()
+
+" ── Mappings (leader: Space) ───────────────────────────────────────────────────
+" Ten, none of them over a vim key; all on the Super+/ cheatsheet (cheatsheets/vim.tsv).
+if !exists('g:mapleader')
+  let g:mapleader = ' '
+endif
+
+" "+ is the desktop clipboard (CopyQ keeps its history). A vim built without it
+" (vim.basic: install vim-gtk3) uses the unnamed register and says so once.
+function! s:clip(op) abort
+  if has('clipboard')
+    return '"+' . a:op
+  endif
+  if !get(s:, 'clip_told', 0) && has('timers')
+    let s:clip_told = 1
+    call timer_start(50, function('s:clip_hint'))
+  endif
+  return a:op
+endfunction
+
+function! s:clip_hint(...) abort
+  echohl WarningMsg
+  echomsg 'This vim has no clipboard (install vim-gtk3); used the unnamed register'
+  echohl None
+endfunction
+
+nnoremap <silent> <Leader>w :update<CR>
+nnoremap <expr> <Leader>y <SID>clip('y')
+xnoremap <expr> <Leader>y <SID>clip('y')
+nnoremap <expr> <Leader>p <SID>clip('p')
+xnoremap <expr> <Leader>p <SID>clip('p')
+nnoremap <expr> <Leader>P <SID>clip('P')
+nnoremap <silent> <Leader>h :nohlsearch<CR>
+nnoremap <silent> <Leader>e :Explore<CR>
+nnoremap <Leader>b :ls<CR>:buffer<Space>
+nnoremap <Leader>s :%s/\C\<<C-r><C-w>\>//g<Left><Left>
+nnoremap <silent> <Leader>l :set list!<CR>
+nnoremap <silent> <Leader>z :setlocal spell!<CR>
+
+" ── Autocommands ───────────────────────────────────────────────────────────────
+" Follow the desktop theme: reload the scheme when spark-theme rewrites it.
+let s:stamp = getftime(s:scheme)
+function! s:theme_check(...) abort
+  let l:t = getftime(s:scheme)
+  if l:t == s:stamp
+    return
+  endif
+  " a second write within the same second keeps the mtime: look again next time
+  let s:stamp = localtime() - l:t < 2 ? -2 : l:t
+  let l:now = get(g:, 'colors_name', '')
+  if l:t >= 0 && (l:now ==# 'spark' || (s:fallback !=# '' && l:now ==# s:fallback))
+    silent! colorscheme spark
+    if get(g:, 'colors_name', '') ==# 'spark'
+      let s:fallback = ''
+    endif
+  endif
+endfunction
+if has('timers') && !exists('s:timer')
+  let s:timer = timer_start(2000, function('s:theme_check'), {'repeat': -1})
+endif
+
+" Flash what was just yanked (180 ms), like the desktop's short, quiet motion.
+function! s:yank_flash() abort
+  if !get(g:, 'spark_yank_flash', 1) || v:event.operator !=# 'y' || !has('timers')
+    return
+  endif
+  let [l:l1, l:c1] = getpos("'[")[1:2]
+  let [l:l2, l:c2] = getpos("']")[1:2]
+  if l:l2 - l:l1 > 400
+    return
+  endif
+  let l:type = v:event.regtype
+  if l:type ==# 'V'
+    let l:pos = range(l:l1, l:l2)
+  elseif l:type ==# 'v'
+    let l:pos = l:l1 == l:l2 ? [[l:l1, l:c1, l:c2 - l:c1 + 1]]
+          \ : [[l:l1, l:c1, 9999]] + range(l:l1 + 1, l:l2 - 1) + [[l:l2, 1, l:c2]]
+  else                                    " a block: the same columns on every line
+    let l:pos = map(range(l:l1, l:l2), printf('[v:val, %d, %d]', min([l:c1, l:c2]), abs(l:c2 - l:c1) + 1))
+  endif
+  let l:ids = []
+  while !empty(l:pos)                     " matchaddpos() takes eight positions at a time
+    call add(l:ids, matchaddpos('SparkYank', l:pos[:7], 20))
+    let l:pos = l:pos[8:]
+  endwhile
+  call timer_start(180, function('s:unflash', [l:ids, win_getid()]))
+endfunction
+
+function! s:unflash(ids, win, ...) abort
+  for l:id in a:ids
+    silent! call matchdelete(l:id, a:win)
+  endfor
+endfunction
+
+augroup spark_vim
+  autocmd!
+  autocmd ColorScheme * call s:links()
+  " gvim reads ~/.gvimrc (where a Nerd Font 'guifont' is set) after this file
+  autocmd GUIEnter * call s:links()
+  autocmd FocusGained * call s:theme_check()
+  " the cursor line marks the focused window only (unless you turned it off: set nocursorline)
+  autocmd WinEnter * if &g:cursorline | setlocal cursorline | endif
+  autocmd WinLeave * setlocal nocursorline
+  if exists('##TextYankPost')
+    autocmd TextYankPost * call s:yank_flash()
+  endif
+  " no undo history or swap copies of scratch files, nor of files that hold secrets (shell
+  " startup files often export API keys, and an undo file would keep a removed one for good)
+  autocmd BufReadPre,BufNewFile /tmp/*,/var/tmp/*,/dev/shm/*,/run/user/*,*/.config/credentials/*,
+        \~/.zshrc,~/.zshenv,~/.bashrc,~/.profile,~/.netrc,~/.git-credentials,*.env
+        \ setlocal noundofile noswapfile
+augroup END
+
+" ── Local overrides ────────────────────────────────────────────────────────────
+if filereadable(expand('~/.vimrc.local'))
+  source ~/.vimrc.local
+endif
+let s:g = s:glyphs()             " ~/.vimrc.local may have set g:spark_glyphs

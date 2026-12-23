@@ -1,0 +1,631 @@
+#!/usr/bin/env bash
+# spark-wallpaper: the desktop background. Rendered from the theme palette in one of
+# several styles by spark-wallpaper-gen.py and cached in wallpapers/, or a picture.
+#
+# What shows (the first that applies):
+#   1. WALLPAPER=/path/to/picture in spark.conf;
+#   2. WALLPAPER_STYLE=theme and the theme has a picture (wallpaper=<path>: themes that
+#      `spark-theme` built from an image);
+#   3. a rendered style: WALLPAPER_STYLE if it names one, else the theme's wallpaper_style.
+# Renders are wallpapers/<theme>-<style>-<W>x<H>.png for the default layout, and
+# ...-<W>x<H>-s<seed>.png once `new` has picked another one (the seed lives in
+# $SPARK_STATE/wallpaper-seed and is shared by every theme and style, so switching either
+# keeps the layout).
+#
+# Every set, new and style also refreshes two pictures that other parts read (DESIGN.md
+# 17.4), in ${XDG_CACHE_HOME:-~/.cache}/spark-desktop/: panel.png, a portrait crop for
+# the launcher's image panel, and lock.png, the wallpaper darkened and blurred at the
+# monitor's size for the lock screen. Readers cope when either is missing.
+
+SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
+# shellcheck source=../lib/spark.sh
+. "$SPARK/lib/spark.sh"
+set -u -o pipefail
+
+WALLDIR="$SPARK/wallpapers"
+GEN="$SPARK/bin/spark-wallpaper-gen.py"
+SEED_FILE="$SPARK_STATE/wallpaper-seed"
+VERSION_FILE="$SPARK_STATE/wallpaper-version"   # the generator version of the renders
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/spark-desktop"
+DEFAULT_SEED=14            # curated layout
+DEFAULT_SIZE=3840x2160     # when there is no X display to ask
+KEEP=12                    # full-size renders kept in wallpapers/ (least recently shown go)
+
+usage() {
+  cat <<'EOF'
+usage: spark-wallpaper [set]
+       spark-wallpaper generate [--force] [--theme NAME] [--size WxH] [--seed N] [--style NAME]
+       spark-wallpaper new
+       spark-wallpaper styles [-v]
+       spark-wallpaper style NAME|next|prev|theme
+       spark-wallpaper pick
+
+  set        apply the wallpaper: WALLPAPER from spark.conf if it is a picture, else the
+             theme's picture or the style (WALLPAPER_STYLE, or the theme's own) rendered
+             for the largest active monitor (first time ~1 s). Falls back to bg_dark.
+  generate   render a wallpaper (skipped if cached, unless --force) and print its path;
+             no X needed. Defaults: current theme and style, largest monitor (3840x2160
+             without X), current layout seed. A theme picture is printed as is.
+  new        pick a fresh layout (seed), render it and apply it.
+  styles     list the styles (-v: with descriptions; * marks the one in use).
+  style      show a style and remember it in spark.conf (WALLPAPER_STYLE): a name from
+             `styles`, next/prev to cycle, or theme (the theme's own style or picture).
+  pick       choose a style from a grid of previews (rofi).
+
+Styles: aurora, dunes, waves, nebula, contours (see `styles -v`). Each also writes
+~/.cache/spark-desktop/panel.png and lock.png for the launcher and the lock screen.
+EOF
+}
+
+# --- helpers ------------------------------------------------------------------------
+
+theme_ok() {  # theme_ok NAME: a plain theme id with a file in themes/ (ids end up in paths)
+  case "$1" in ''|*/*) return 1 ;; esac
+  [ -r "$SPARK/themes/$1.theme" ]
+}
+
+theme_name() {  # THEME if it is valid, else midnight (a typo shouldn't cost the wallpaper)
+  if theme_ok "$THEME"; then echo "$THEME"; else echo midnight; fi
+}
+
+theme_get() {  # theme_get THEME KEY → the key's value from themes/THEME.theme, or nothing
+  local var="T_$2"
+  ( unset "$var"; spark_theme_load "$1" >/dev/null 2>&1; printf '%s' "${!var:-}" )
+}
+
+theme_picture() {  # theme_picture THEME → the theme's own picture, if it has a usable one
+  local p
+  p=$(theme_get "$1" wallpaper)
+  [ -n "$p" ] || return 1
+  # shellcheck disable=SC2088  # a "~/" in a theme file: expand it ourselves
+  case "$p" in "~/"*) p="$HOME/${p#"~/"}" ;; esac
+  if [ -f "$p" ] && [ -r "$p" ]; then
+    printf '%s\n' "$p"
+    return 0
+  fi
+  spark_log "wallpaper: theme $1 names wallpaper=$p, which is not a readable file"
+  return 1
+}
+
+screen_size() {  # largest active monitor as WxH, by area
+  local w h size="" area=0
+  if [ -n "${DISPLAY:-}" ] && have xrandr; then
+    # " 0: +*USB-C-2 3440/800x1440/335+0+0  USB-C-2"  ->  "3440 1440"
+    while read -r w h; do
+      if [ "$((w * h))" -gt "$area" ]; then area=$((w * h)); size="${w}x${h}"; fi
+    done < <(xrandr --listactivemonitors 2>/dev/null |
+             sed -nE 's#^ *[0-9]+: +[^ ]+ ([0-9]+)/[0-9]+x([0-9]+)/.*#\1 \2#p')
+  fi
+  echo "${size:-$DEFAULT_SIZE}"
+}
+
+current_seed() {
+  local s=""
+  [ -r "$SEED_FILE" ] && read -r s <"$SEED_FILE"
+  case "$s" in ''|*[!0-9]*) s=$DEFAULT_SEED ;; esac
+  [ "${#s}" -le 9 ] || s=$DEFAULT_SEED     # stay well inside the generator's 32 bits
+  echo "$((10#$s))"
+}
+
+wall_path() {  # wall_path THEME STYLE WxH SEED
+  if [ "$4" = "$DEFAULT_SEED" ]; then
+    printf '%s/%s-%s-%s.png\n' "$WALLDIR" "$1" "$2" "$3"
+  else
+    printf '%s/%s-%s-%s-s%s.png\n' "$WALLDIR" "$1" "$2" "$3" "$4"
+  fi
+}
+
+find_python() {  # first interpreter that can import numpy and PIL (see DESIGN.md §9)
+  local py
+  for py in "$HOME/envs/default/.venv/bin/python" /usr/bin/python3; do
+    if [ -x "$py" ] && "$py" -I -c 'import numpy, PIL' >/dev/null 2>&1; then
+      echo "$py"
+      return 0
+    fi
+  done
+  return 1
+}
+
+gen_version() {  # the generator's VERSION: renders from another version are stale
+  sed -n 's/^VERSION = \([0-9][0-9]*\).*/\1/p' "$GEN" 2>/dev/null | head -n1
+}
+
+style_names() {  # the generator's styles, one per line (cached per boot and generator)
+  local cache stamp py
+  stamp=$(stat -c %Y "$GEN" 2>/dev/null) || return 1
+  cache="$SPARK_RUN/wallpaper-styles.$stamp"
+  if [ ! -s "$cache" ]; then
+    rm -f "$SPARK_RUN"/wallpaper-styles.* 2>/dev/null
+    # --list-styles needs neither numpy nor PIL: any python3 will do
+    for py in /usr/bin/python3 python3; do
+      if "$py" -I "$GEN" --list-styles >"$cache.tmp" 2>/dev/null && [ -s "$cache.tmp" ]; then
+        mv -f "$cache.tmp" "$cache"
+        break
+      fi
+    done
+    rm -f "$cache.tmp"
+  fi
+  [ -s "$cache" ] && cat "$cache"
+}
+
+is_style() { [ -n "$1" ] && style_names | grep -qxF -- "$1"; }
+
+default_style() { style_names | head -n1; }
+
+notify_once() {  # notify_once KEY SUMMARY BODY: at most once per boot per KEY
+  local mark
+  mark="$SPARK_RUN/wallpaper-notified-$(printf '%s' "$1" | md5sum | cut -c1-12)"
+  [ -e "$mark" ] && return 0
+  : >"$mark"
+  spark_notify -u low -i dialog-warning "$2" "$3"
+}
+
+custom_wallpaper() {  # prints the image named by WALLPAPER=path, if it is usable
+  local p="${WALLPAPER:-auto}"
+  case "$p" in ''|auto) return 1 ;; esac
+  # shellcheck disable=SC2088  # a quoted "~/" from spark.conf: expand it ourselves
+  case "$p" in "~/"*) p="$HOME/${p#"~/"}" ;; esac
+  if [ -f "$p" ] && [ -r "$p" ]; then
+    echo "$p"
+    return 0
+  fi
+  spark_log "wallpaper: WALLPAPER=$p is not a readable file, using the generated one"
+  notify_once "missing:$p" "Wallpaper not found" "WALLPAPER=$p in spark.conf; showing the generated one."
+  return 1
+}
+
+resolve() {  # resolve THEME → SRC_KIND (file|style) and SRC (picture path or style name)
+  local theme="$1" pref="${WALLPAPER_STYLE:-theme}" own
+  SRC_KIND="style" SRC=""
+  if SRC=$(custom_wallpaper); then SRC_KIND="file"; return 0; fi
+  if [ "$pref" = theme ] || [ -z "$pref" ]; then
+    if SRC=$(theme_picture "$theme"); then SRC_KIND="file"; return 0; fi
+    pref=""
+  elif ! is_style "$pref"; then
+    spark_log "wallpaper: WALLPAPER_STYLE=$pref is not a style, using the theme's"
+    notify_once "style:$pref" "Wallpaper style" \
+      "WALLPAPER_STYLE=$pref in spark.conf is not a style (spark-wallpaper styles); showing the theme's."
+    pref=""
+  fi
+  own=$(theme_get "$theme" wallpaper_style)
+  if [ -z "$pref" ]; then
+    if is_style "$own"; then pref=$own; else pref=$(default_style); fi
+  fi
+  SRC=${pref:-aurora}
+}
+
+check_version() {  # renders from an older generator look different: drop them once
+  local v old=""
+  v=$(gen_version)
+  [ -n "$v" ] || return 0
+  [ -r "$VERSION_FILE" ] && read -r old <"$VERSION_FILE"
+  [ "$old" = "$v" ] && return 0
+  prune_renders all
+  printf '%s\n' "$v" >"$VERSION_FILE" 2>/dev/null
+  return 0
+}
+
+ours() {  # ours FILE → the generator wrote FILE (save_png puts this in a PNG tEXt chunk)
+  head -c 4096 -- "$1" 2>/dev/null | grep -aqF 'spark-wallpaper-gen.py'
+}
+
+render_kind() {  # render_kind FILE → v2 for <theme>-<style>-<W>x<H>[-s<seed>].png, v1 for
+                 # v1's <theme>-<W>x<H>[-s<seed>].png; fails for anything else. Only files
+                 # the generator wrote count: a picture of yours named like a render (say a
+                 # downloaded gruvbox-3840x2160.png) is never touched.
+  local base=${1##*/} t rest
+  for t in "$SPARK"/themes/*.theme; do
+    t=${t##*/}
+    t=${t%.theme}
+    case "$base" in "$t"-*) ;; *) continue ;; esac
+    rest=${base#"$t"-}
+    if [[ "$rest" =~ ^[0-9]+x[0-9]+(-s[0-9]+)?\.png$ ]]; then
+      ours "$1" || return 1
+      echo v1; return 0
+    fi
+    if [[ "$rest" =~ ^([a-z]+)-[0-9]+x[0-9]+(-s[0-9]+)?\.png$ ]] && is_style "${BASH_REMATCH[1]}"; then
+      ours "$1" || return 1
+      echo v2; return 0
+    fi
+  done
+  return 1
+}
+
+prune_renders() {  # prune_renders all | prune_renders SEED [KEEP_FILE]
+  # all: every render (they came from another generator version). Otherwise v1 leftovers,
+  # the layouts of earlier `new` seeds, and all but the KEEP most recently shown renders.
+  local mode="$1" keep_file="${2:-}" f kind seed n=0
+  local -a files=()
+  for f in "$WALLDIR"/*.png; do
+    [ -e "$f" ] || continue
+    kind=$(render_kind "$f") || continue
+    [ "$f" = "$keep_file" ] && continue   # the one just rendered or shown stays, always
+    if [ "$mode" = all ] || [ "$kind" = v1 ]; then rm -f -- "$f"; continue; fi
+    seed=$DEFAULT_SEED
+    [[ "$f" =~ -s([0-9]+)\.png$ ]] && seed=${BASH_REMATCH[1]}
+    if [ "$seed" != "$DEFAULT_SEED" ] && [ "$seed" != "$mode" ]; then rm -f -- "$f"; continue; fi
+    files+=("$f")
+  done
+  [ "${#files[@]}" -ge "$KEEP" ] || return 0
+  while IFS= read -r f; do
+    n=$((n + 1))
+    [ "$n" -ge "$KEEP" ] && rm -f -- "$f"   # KEEP - 1 others plus keep_file
+  done < <(stat -c '%Y %n' -- "${files[@]}" 2>/dev/null | sort -rn | cut -d' ' -f2-)
+}
+
+generate() {  # generate THEME STYLE WxH SEED FORCE(0|1) -> prints the PNG path
+  local theme="$1" style="$2" size="$3" seed="$4" force="$5" out py rc
+  check_version
+  out=$(wall_path "$theme" "$style" "$size" "$seed")
+  if [ "$force" = 0 ] && [ -s "$out" ]; then
+    echo "$out"
+    return 0
+  fi
+  if ! py=$(find_python); then
+    echo "spark-wallpaper: no Python with numpy and PIL (sudo apt install python3-numpy python3-pil)" >&2
+    spark_log "wallpaper: no python with numpy and PIL"
+    return 1
+  fi
+  mkdir -p "$WALLDIR" || return 1
+  # One render at a time: autostart, hotplug and theme switches can all ask at once;
+  # whoever waits finds the finished file instead of rendering it again.
+  {
+    if ! flock -w 120 8; then
+      echo "spark-wallpaper: timed out waiting for another render" >&2
+      return 1
+    fi
+    if [ "$force" = 1 ] || [ ! -s "$out" ]; then
+      "$py" -I "$GEN" --theme "$theme" --style "$style" --size "$size" --seed "$seed" --out "$out"
+    fi
+  } 8>"$SPARK_RUN/wallpaper.lock"
+  rc=$?
+  if [ "$rc" -ne 0 ] || [ ! -s "$out" ]; then
+    spark_log "wallpaper: render failed ($theme $style $size seed $seed, exit $rc)"
+    return 1
+  fi
+  prune_renders "$(current_seed)" "$out"
+  echo "$out"
+}
+
+ident() {  # ident FILE → what changes when FILE's picture does. Renders are replaced
+  # atomically (a new inode) and touched when shown (pruning order), so not their mtime.
+  case "$1" in
+    "$WALLDIR"/*) stat -c '%i %s' -- "$1" 2>/dev/null ;;
+    *) stat -c '%Y %s' -- "$1" 2>/dev/null ;;
+  esac
+}
+
+derive() {  # derive PICTURE WxH: refresh panel.png and lock.png when the picture changed
+  local src="$1" size="$2" stamp old="" py rc
+  stamp="$src|$(ident "$src")|$size|v$(gen_version)"
+  [ -r "$CACHE/wallpaper.stamp" ] && read -r old <"$CACHE/wallpaper.stamp"
+  if [ "$old" = "$stamp" ] && [ -s "$CACHE/panel.png" ] && [ -s "$CACHE/lock.png" ]; then
+    return 0
+  fi
+  mkdir -p "$CACHE" 2>/dev/null || return 1
+  if ! py=$(find_python); then
+    rm -f -- "$CACHE/panel.png" "$CACHE/lock.png" "$CACHE/wallpaper.stamp"   # readers fall back
+    return 1
+  fi
+  {
+    flock -w 60 7 || return 1
+    "$py" -I "$GEN" --derive "$src" --size "$size" --panel "$CACHE/panel.png" --lock "$CACHE/lock.png"
+  } 7>"$SPARK_RUN/wallpaper-derive.lock"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    spark_log "wallpaper: could not derive panel.png/lock.png from $src (exit $rc)"
+    rm -f -- "$CACHE/panel.png" "$CACHE/lock.png" "$CACHE/wallpaper.stamp"
+    return 1
+  fi
+  printf '%s\n' "$stamp" >"$CACHE/wallpaper.stamp"
+}
+
+has_root_picture() {  # is some wallpaper already showing (feh sets _XROOTPMAP_ID)?
+  have xprop && xprop -root _XROOTPMAP_ID 2>/dev/null | grep -q 'pixmap id'
+}
+
+solid() {  # plain bg_dark: instant, and the fallback when there is no picture
+  spark_theme_load "$(theme_name)" 2>/dev/null
+  have xsetroot && xsetroot -solid "${T_bg_dark:-#16161e}" 2>/dev/null
+  return 0
+}
+
+apply_image() {  # apply_image FILE: fill every monitor, else fall back to the colour
+  # One feh at a time: each frees the previous root pixmap, so two racing (hotplug
+  # plus a theme switch) can trip over each other's pixmap and fail with an X error.
+  {
+    flock -w 30 7 || true
+    if [ -n "$1" ] && have feh && feh --no-fehbg --bg-fill "$1" 2>/dev/null; then
+      return 0
+    fi
+    [ -n "$1" ] && have feh && spark_log "wallpaper: feh could not set $1"
+    solid
+    return 1
+  } 7>"$SPARK_RUN/wallpaper-apply.lock"
+}
+
+show() {  # show: put the wallpaper up (DISPLAY set) and refresh the derived pictures
+  local theme size seed img
+  theme=$(theme_name)
+  size=$(screen_size)
+  resolve "$theme"
+  if [ "$SRC_KIND" = file ]; then
+    apply_image "$SRC"
+    derive "$SRC" "$size"
+    return 0
+  fi
+  seed=$(current_seed)
+  img=$(wall_path "$theme" "$SRC" "$size" "$seed")
+  if [ -s "$img" ] && [ "$(gen_version)" = "$(cat "$VERSION_FILE" 2>/dev/null)" ]; then
+    touch -c -- "$img" 2>/dev/null   # recently shown: pruned last
+  else
+    # The first render takes a second or so. Show the theme colour meanwhile, unless a
+    # picture is already up (a theme switch keeps the old one till then).
+    has_root_picture || solid
+    if ! img=$(generate "$theme" "$SRC" "$size" "$seed" 0); then
+      notify_once "render:$theme:$SRC:$size" "Wallpaper" \
+        "Could not render the $theme wallpaper (see ~/.local/state/spark-desktop/spark.log). Using a plain colour."
+      apply_image ""
+      return 1
+    fi
+  fi
+  apply_image "$img" || return 1
+  derive "$img" "$size"
+  return 0
+}
+
+refuse_custom() {  # a picture in spark.conf wins over every style: say so instead
+  local custom
+  custom=$(custom_wallpaper) || return 1
+  echo "spark-wallpaper: WALLPAPER in spark.conf is $custom; set WALLPAPER=auto to use the styles" >&2
+  spark_notify -u low -i dialog-information "Wallpaper" \
+    "spark.conf sets WALLPAPER to your own picture. Set WALLPAPER=auto for the generated styles."
+  return 0
+}
+
+current_choice() {  # the style (or "image") on screen for the current theme
+  resolve "$(theme_name)"
+  if [ "$SRC_KIND" = file ]; then echo image; else echo "$SRC"; fi
+}
+
+# --- commands -----------------------------------------------------------------------
+
+cmd_set() {
+  if [ -z "${DISPLAY:-}" ]; then
+    echo "spark-wallpaper: no X display (DISPLAY is unset)" >&2
+    return 1
+  fi
+  show
+}
+
+cmd_generate() {
+  local force=0 theme="" size="" seed="" style=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --force) force=1 ;;
+      --theme|--size|--seed|--style)
+        if [ $# -lt 2 ]; then echo "spark-wallpaper: $1 needs a value" >&2; return 2; fi
+        case "$1" in
+          --theme) theme="$2" ;; --size) size="$2" ;; --seed) seed="$2" ;; --style) style="$2" ;;
+        esac
+        shift ;;
+      --theme=*) theme="${1#*=}" ;;
+      --size=*) size="${1#*=}" ;;
+      --seed=*) seed="${1#*=}" ;;
+      --style=*) style="${1#*=}" ;;
+      -h|--help) usage; return 0 ;;
+      *) echo "spark-wallpaper: unknown option '$1'" >&2; usage >&2; return 2 ;;
+    esac
+    shift
+  done
+  theme="${theme:-$(theme_name)}"
+  if ! theme_ok "$theme"; then
+    echo "spark-wallpaper: no such theme '$theme'" >&2
+    return 2
+  fi
+  size="${size:-$(screen_size)}"
+  if ! [[ "$size" =~ ^[0-9]+x[0-9]+$ ]]; then
+    echo "spark-wallpaper: --size must look like 3440x1440" >&2
+    return 2
+  fi
+  seed="${seed:-$(current_seed)}"
+  if ! [[ "$seed" =~ ^[0-9]{1,9}$ ]]; then
+    echo "spark-wallpaper: --seed must be a number of up to 9 digits" >&2
+    return 2
+  fi
+  if [ -n "$style" ]; then
+    if ! is_style "$style"; then
+      echo "spark-wallpaper: no such style '$style' (have: $(style_names | paste -sd' '))" >&2
+      return 2
+    fi
+  else
+    local WALLPAPER=auto   # generate renders; a picture in spark.conf is not its business
+    resolve "$theme"
+    if [ "$SRC_KIND" = file ]; then   # the theme's own picture: nothing to render
+      echo "$SRC"
+      return 0
+    fi
+    style=$SRC
+  fi
+  generate "$theme" "$style" "$size" "$((10#$seed))" "$force"
+}
+
+cmd_new() {
+  local old seed img theme style
+  refuse_custom && return 1
+  theme=$(theme_name)
+  resolve "$theme"
+  if [ "$SRC_KIND" = file ]; then
+    # the theme's picture has no layouts: a new one means its own style, re-rolled
+    style=$(theme_get "$theme" wallpaper_style)
+    is_style "$style" || style=$(default_style)
+    spark_conf_set WALLPAPER_STYLE "$style"
+  else
+    style=$SRC
+  fi
+  old=$(current_seed)
+  seed=$old
+  while [ "$seed" = "$old" ]; do
+    seed=$(( ((RANDOM << 15) | RANDOM) % 999999999 + 1 ))
+  done
+  mkdir -p "$SPARK_STATE" 2>/dev/null
+  if ! printf '%s\n' "$seed" >"$SEED_FILE"; then
+    echo "spark-wallpaper: cannot write $SEED_FILE" >&2
+    return 1
+  fi
+  if ! img=$(generate "$theme" "$style" "$(screen_size)" "$seed" 0); then
+    printf '%s\n' "$old" >"$SEED_FILE"      # keep the layout that still works
+    spark_notify -u normal -i dialog-warning "Wallpaper" "Could not render a new wallpaper (see spark.log)."
+    return 1
+  fi
+  if [ -n "${DISPLAY:-}" ]; then
+    apply_image "$img"
+    derive "$img" "$(screen_size)"
+  fi
+  echo "$img"
+  spark_notify -u low -i preferences-desktop-wallpaper "New wallpaper" "$style, layout $seed"
+  return 0
+}
+
+star() { if [ "$1" = "$2" ]; then printf '*'; else printf ' '; fi; }   # star A B: * if A = B
+
+cmd_styles() {
+  local verbose=0 cur="" name text py
+  case "${1:-}" in -v|--verbose) verbose=1 ;; '') ;; *) usage >&2; return 2 ;; esac
+  if [ "$verbose" = 0 ]; then
+    style_names
+    return
+  fi
+  cur=$(current_choice)
+  for py in /usr/bin/python3 python3; do
+    "$py" -I "$GEN" --list-styles -v 2>/dev/null && break
+  done | while IFS=$'\t' read -r name text; do
+    printf '%s %-9s %s\n' "$(star "$name" "$cur")" "$name" "$text"
+  done
+  if theme_picture "$(theme_name)" >/dev/null; then
+    printf '%s %-9s %s\n' "$(star image "$cur")" image \
+      "the theme's own picture (style theme)"
+  fi
+}
+
+cmd_style() {
+  local want="${1:-}" cur next="" theme name
+  local -a order=()
+  [ -n "$want" ] || { usage >&2; return 2; }
+  refuse_custom && return 1
+  theme=$(theme_name)
+  theme_picture "$theme" >/dev/null && order+=(image)
+  while IFS= read -r name; do order+=("$name"); done < <(style_names)
+  case "$want" in
+    next|prev)
+      cur=$(current_choice)
+      local i n=${#order[@]} at=0
+      for i in "${!order[@]}"; do [ "${order[$i]}" = "$cur" ] && at=$i; done
+      if [ "$want" = next ]; then next=${order[$(( (at + 1) % n ))]}
+      else next=${order[$(( (at + n - 1) % n ))]}; fi ;;
+    theme|image)
+      if [ "$want" = image ] && ! theme_picture "$theme" >/dev/null; then
+        echo "spark-wallpaper: the $theme theme has no picture" >&2
+        return 2
+      fi
+      next=theme ;;
+    *)
+      if ! is_style "$want"; then
+        echo "spark-wallpaper: no such style '$want' (have: $(style_names | paste -sd' '))" >&2
+        return 2
+      fi
+      next=$want ;;
+  esac
+  [ "$next" = image ] && next=theme
+  spark_conf_set WALLPAPER_STYLE "$next"
+  WALLPAPER_STYLE=$next
+  if [ -n "${DISPLAY:-}" ]; then
+    show || return 1
+  else
+    cmd_generate >/dev/null || return 1
+  fi
+  spark_notify -u low -i preferences-desktop-wallpaper "Wallpaper: $(current_choice)" ""
+  return 0
+}
+
+cmd_pick() {
+  local theme size seed py rasi pic cur rows choice mesg active=-1 i=0 name path
+  local -a names=() args=() mark=()
+  if [ -z "${DISPLAY:-}" ] || ! have rofi; then
+    echo "spark-wallpaper: pick needs X and rofi" >&2
+    return 1
+  fi
+  if ! py=$(find_python); then
+    spark_notify -u normal -i dialog-warning "Wallpaper" "Previews need numpy and PIL (sudo apt install python3-numpy python3-pil)."
+    return 1
+  fi
+  theme=$(theme_name)
+  size=$(screen_size)
+  seed=$(current_seed)
+  pic=$(theme_picture "$theme") || pic=""
+  cur=$(current_choice)
+  args=(--thumbs "$CACHE/thumbs" --theme "$theme" --seed "$seed" --size "$size")
+  [ -n "$pic" ] && args+=(--image "$pic")
+  if ! rows=$("$py" -I "$GEN" "${args[@]}" 2>>"$SPARK_STATE/spark.log"); then
+    spark_notify -u normal -i dialog-warning "Wallpaper" "Could not draw the previews (see spark.log)."
+    return 1
+  fi
+  while IFS=$'\t' read -r name path; do
+    [ -n "$name" ] || continue
+    [ "$name" = "$cur" ] && active=$i
+    names+=("$name")
+    i=$((i + 1))
+  done <<<"$rows"
+  mesg="⏎ apply · ←→ or ctrl+h/l move · esc close"
+  if custom_wallpaper >/dev/null 2>&1; then
+    mesg="WALLPAPER in spark.conf is your own picture: set it to auto to use these"
+    active=-1
+  fi
+  [ "$active" -ge 0 ] && mark=(-a "$active" -selected-row "$active")
+  rasi="$HOME/.config/rofi/wallpaper.rasi"
+  [ -r "$rasi" ] || rasi="$SPARK/config/rofi/wallpaper.rasi"
+  # One row of cards, as many columns as there are cards (5, or 6 with a theme picture):
+  # a filmstrip, never a grid with an empty slot. Card 256 + gap 16; window padding and
+  # border 44 (the sums in wallpaper.rasi).
+  local n=${#names[@]}
+  [ "$n" -ge 1 ] || n=1
+  # Rows are "name\0icon\x1fcard.png" (rofi -dmenu row options). The grid moves with the
+  # arrow keys and Ctrl+h/l, so those leave the entry's cursor and mode switching (there
+  # is one mode); -scroll-method 0 keeps the first card in view when a later one is
+  # selected (config.rasi scrolls line by line).
+  choice=$(while IFS=$'\t' read -r name path; do
+             [ -n "$name" ] && printf '%s\0icon\x1f%s\n' "$name" "$path"
+           done <<<"$rows" |
+    rofi -dmenu -i -p wallpaper -show-icons -format i -no-custom \
+      -theme "$rasi" -theme-str "window { width: $((n * 256 + (n - 1) * 16 + 44))px; } listview { columns: $n; lines: 1; }" \
+      -mesg "$mesg" "${mark[@]}" -scroll-method 0 \
+      -kb-mode-next "" -kb-mode-previous "" \
+      -kb-move-char-back "Control+b" -kb-move-char-forward "Control+f" \
+      -kb-row-left "Left,Control+h,Control+Page_Up" -kb-row-right "Right,Control+l,Control+Page_Down")
+  if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -ge "${#names[@]}" ]; then
+    return 0   # Esc
+  fi
+  name=${names[$choice]}
+  [ "$name" = "$cur" ] && return 0
+  [ "$name" = image ] && name=theme
+  cmd_style "$name"
+}
+
+case "${1:-set}" in
+  set)
+    if [ $# -gt 1 ]; then usage >&2; exit 2; fi
+    cmd_set ;;
+  generate) shift; cmd_generate "$@" ;;
+  new)
+    if [ $# -gt 1 ]; then usage >&2; exit 2; fi
+    cmd_new ;;
+  styles) shift; cmd_styles "$@" ;;
+  style)
+    if [ $# -ne 2 ]; then usage >&2; exit 2; fi
+    cmd_style "$2" ;;
+  pick)
+    if [ $# -gt 1 ]; then usage >&2; exit 2; fi
+    cmd_pick ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

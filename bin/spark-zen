@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# spark-zen: zen mode (Super+z). On: hide the bar and drop every gap. Off: show the bar and
+# restore GAPS_INNER/GAPS_OUTER. The state lives in $SPARK_RUN/zen (read by spark-autotile,
+# which leaves centring alone while zen is on).
+SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
+# shellcheck source=../lib/spark.sh
+. "$SPARK/lib/spark.sh"
+set -u -o pipefail
+
+STATE="$SPARK_RUN/zen"
+
+usage() { echo "usage: spark-zen [toggle|on|off|status]   (no argument = toggle)"; }
+
+int_or() {  # int_or VALUE DEFAULT → VALUE if it is a whole number of pixels
+  if [[ "$1" =~ ^[0-9]+$ ]]; then printf '%s' "$1"; else printf '%s' "$2"; fi
+}
+
+# Gap sizes (left right) between the focused workspace and its output, or nothing if unknown.
+outer_gaps() {
+  have jq || return 0
+  i3-msg -t get_tree 2>/dev/null | jq -r '
+    first(.. | objects | select(.type == "con" and .name == "content") | . as $c
+          | .nodes[] | select(.type == "workspace")
+          | select([.. | objects | .focused] | any)
+          | "\(.rect.x - $c.rect.x) \($c.rect.x + $c.rect.width - .rect.x - .rect.width)") // empty' 2>/dev/null
+}
+
+# A config reload (Super+Shift+c) or restart brings the configured gaps back, so an "on"
+# state whose gaps are no longer zero is stale and counts as off.
+active() {
+  local gaps
+  [ "$(cat "$STATE" 2>/dev/null)" = on ] || return 1
+  gaps=$(outer_gaps)
+  [ -z "$gaps" ] || [ "$gaps" = "0 0" ]
+}
+
+zen_on() {
+  printf 'on\n' >"$STATE"        # first, so spark-autotile never centres in between
+  i3-msg -q 'gaps inner all set 0; gaps outer all set 0' >/dev/null 2>&1
+  have polybar-msg && polybar-msg cmd hide >/dev/null 2>&1
+  return 0
+}
+
+zen_off() {
+  rm -f "$STATE"
+  i3-msg -q "gaps inner all set $(int_or "$GAPS_INNER" 10); gaps outer all set $(int_or "$GAPS_OUTER" 6)" >/dev/null 2>&1
+  have polybar-msg && polybar-msg cmd show >/dev/null 2>&1
+  i3-msg -t send_tick spark:center >/dev/null 2>&1   # spark-autotile re-centres a lone window
+  return 0
+}
+
+have i3-msg || exit 1
+case "${1:-toggle}" in
+  toggle) if active; then zen_off; else zen_on; fi ;;
+  on) zen_on ;;
+  off) zen_off ;;
+  status) if active; then echo on; else echo off; fi ;;
+  -h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

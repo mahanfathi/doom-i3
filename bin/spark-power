@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# spark-power: the power menu (the bar's power button, Super+x then a key, the palette).
+#
+#   spark-power [menu]     a row of big buttons: lock, log out, reboot, power off
+#   spark-power lock       lock the screen now
+#   spark-power logout     ask, then leave i3 for the login screen
+#   spark-power reboot     ask, then systemctl reboot
+#   spark-power poweroff   ask, then systemctl poweroff
+#
+# Log out, reboot and power off always ask "Are you sure?" first. "No" is preselected:
+# y then Enter confirms; Enter alone, n or Esc cancel. Without a display there is no way
+# to ask, so nothing happens. There is deliberately no suspend: people reach this box
+# over SSH and Tailscale, and a sleeping Spark is an unreachable one.
+SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
+# shellcheck source=../lib/spark.sh
+. "$SPARK/lib/spark.sh"
+set -u -o pipefail
+
+usage() {
+  sed -n '2,13s/^# \{0,1\}//p' "$0"
+}
+
+rasi() {  # rasi NAME... → the first NAME.rasi found in ~/.config/rofi, else in the repo
+  local name f
+  for name in "$@"; do
+    for f in "$HOME/.config/rofi/$name.rasi" "$SPARK/config/rofi/$name.rasi"; do
+      [ -r "$f" ] && { printf '%s\n' "$f"; return 0; }
+    done
+  done
+  return 1
+}
+
+host() { hostname 2>/dev/null || uname -n; }
+
+uptime_short() {  # "up 20d 2h", "up 3h 12m", "up 4m": short enough for the header chip
+  local s d h m
+  read -r s _ </proc/uptime 2>/dev/null || return 1
+  s=${s%.*}; d=$((s / 86400)); h=$((s % 86400 / 3600)); m=$((s % 3600 / 60))
+  if [ "$d" -gt 0 ]; then echo "up ${d}d ${h}h"
+  elif [ "$h" -gt 0 ]; then echo "up ${h}h ${m}m"
+  else echo "up ${m}m"
+  fi
+}
+
+colours() {  # FG, DIM, URGENT for the markup, from the theme (Midnight's if unreadable)
+  spark_theme_load "$THEME" 2>/dev/null || true
+  # shellcheck disable=SC2154  # T_* are set by spark_theme_load
+  FG="${T_fg:-#c0caf5}" DIM="${T_fg_dim:-#a9b1d6}" URGENT="${T_urgent:-#f7768e}"
+}
+
+glyph_icon() {  # glyph_icon GLYPH COLOUR → a rofi markup icon (rofi-theme(5), "Icon Handling")
+  printf "<span font_desc='JetBrainsMono Nerd Font' foreground='%s'>%s</span>" "$2" "$1"
+}
+
+button() {  # button GLYPH LABEL → one button of the main row: the glyph, then the label
+  # The glyph takes the button's text colour (power.rasi: the accent when selected); the
+  # label stays in fg at the menu's text size.
+  printf "%s\n<span font_desc='JetBrainsMono Nerd Font Medium 12' foreground='%s'>%s</span>|" \
+    "$1" "$FG" "$2"
+}
+
+# rofi_buttons THEME GLYPH PROMPT MESSAGE [extra rofi args...] < rows → chosen row's index
+rofi_buttons() {
+  local theme="$1" glyph="$2" prompt="$3" mesg="$4"; shift 4
+  # Buttons sit in one row, so ← and → (and vim's Ctrl+h / Ctrl+l, as in the theme and
+  # wallpaper pickers) move between them; the entry's cursor keeps Ctrl+b/f. The mode
+  # keys are unbound: a dmenu has one page, and they would close it as if cancelled.
+  # Paging by screen keeps every button in place.
+  local args=(-dmenu -i -no-custom -format i -p "$prompt" -mesg "$mesg"
+              -kb-mode-next "" -kb-mode-previous ""
+              -kb-move-char-back "Control+b" -kb-move-char-forward "Control+f"
+              -kb-row-left "Left,Control+h,Control+Page_Up" -kb-row-right "Right,Control+l,Control+Page_Down"
+              -scroll-method 0)
+  [ -n "$theme" ] && args+=(-theme "$theme")
+  args+=(-theme-str "textbox-prompt-icon { content: \"$glyph\"; }")
+  rofi "${args[@]}" "$@"
+}
+
+# confirm ACTION → success only when the user explicitly picks "Yes"
+confirm() {
+  local action="$1" what glyph detail choice
+  case "$action" in   # details stay one short line under the question
+    logout)   what="Log out";   glyph="󰍃"; detail="Every window will close." ;;
+    reboot)   what="Reboot";    glyph="󰜉"; detail="SSH sessions to it drop too." ;;
+    poweroff) what="Power off"; glyph="󰐥"; detail="Unreachable until switched on." ;;
+    *) return 1 ;;
+  esac
+  if [ -z "${DISPLAY:-}" ] || ! have rofi; then
+    echo "spark-power: cannot ask for confirmation without rofi on a display; not doing '$action'." >&2
+    return 1
+  fi
+  colours
+  # Prefix matching on the labels, so y (or yes) leaves only Yes and n only No; Enter
+  # still has to be pressed (-auto-select would close early and send the rest of "yes"
+  # to the focused window). Anything but an explicit Yes (Enter on No, Esc, a rofi
+  # error) means no.
+  choice=$(printf 'No, cancel\0icon\x1f%s\nYes, %s\0icon\x1f%s\n' \
+      "$(glyph_icon "󰜺" "$DIM")" "${what,,}" "$(glyph_icon "$glyph" "$URGENT")" |
+    rofi_buttons "$(rasi confirm menu)" "$glyph" "$what $(host)?" \
+      "<b>Are you sure?</b>  $detail" -matching prefix -selected-row 0)
+  [ "$choice" = 1 ]
+}
+
+# act TITLE CMD... → run CMD; tell the user (once) if it fails
+act() {
+  local title="$1" out; shift
+  spark_log "power: $title ($*)"
+  if ! out=$("$@" 2>&1); then
+    spark_notify -u critical -i dialog-error "$title failed" "${out:-$1 exited with an error}"
+    spark_log "power: $title failed: $out"
+    return 1
+  fi
+}
+
+do_lock() {
+  if [ -x "$SPARK/bin/spark-lock" ]; then
+    spark_defer "$SPARK/bin/spark-lock"
+  elif have i3lock; then
+    spark_theme_load "$THEME"
+    # shellcheck disable=SC2154  # T_bg_dark is set by spark_theme_load
+    spark_defer i3lock -n -c "${T_bg_dark#\#}"
+  elif have loginctl; then
+    loginctl lock-session
+  else
+    spark_notify -i dialog-error "Lock screen" "No screen locker found (spark-lock or i3lock)."
+  fi
+}
+
+do_action() {
+  case "$1" in
+    lock)     do_lock ;;
+    logout)   confirm logout   && act "Log out" i3-msg exit ;;
+    reboot)   confirm reboot   && act "Reboot" systemctl reboot ;;
+    poweroff) confirm poweroff && act "Power off" systemctl poweroff ;;
+  esac
+}
+
+menu() {
+  if ! have rofi; then
+    spark_notify -i dialog-error "Power menu" "rofi is not installed (sudo apt install rofi)."
+    exit 1
+  fi
+  colours
+  local up choice
+  up=$(uptime_short) || up=""
+  # Two-line rows: -sep lets a row hold the newline and -eh 2 makes room for it. A single
+  # click runs a button (log out, reboot and power off still ask first).
+  choice=$({ button "󰌾" "Lock"; button "󰍃" "Log out"; button "󰜉" "Reboot"; button "󰐥" "Power off"; } |
+    rofi_buttons "$(rasi power menu)" "󰐥" "power" "$(host)${up:+  ·  $up}" \
+      -sep '|' -eh 2 -markup-rows -me-select-entry "" -me-accept-entry "MousePrimary")
+  case "$choice" in
+    0) do_action lock ;;
+    1) do_action logout ;;
+    2) do_action reboot ;;
+    3) do_action poweroff ;;
+  esac
+}
+
+case "${1:-menu}" in
+  menu) menu ;;
+  lock|logout|reboot|poweroff) do_action "$1" ;;
+  suspend|hibernate|hybrid-sleep|sleep)
+    echo "spark-power: no $1 on this machine: it must stay reachable over SSH and Tailscale." >&2
+    exit 2 ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

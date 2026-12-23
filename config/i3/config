@@ -1,0 +1,536 @@
+# i3 config file (v4)
+# ════════════════════════════════════════════════════════════════════════════════
+#  spark-desktop · i3 4.23 · a vim-flavoured tiling desktop for the DGX Spark
+# ════════════════════════════════════════════════════════════════════════════════
+#
+#  Super ($mod) drives everything, with vim's hjkl for directions:
+#    Super+hjkl moves focus · add Shift to move the window · add Ctrl to resize it.
+#  Modes work like vim's: Super+r resize, Super+g gaps, Super+o open, Super+x system;
+#  Esc, Enter or Ctrl+[ goes back to normal. Super+/ lists every binding (searchable)
+#  and Super+; opens the command palette.
+#
+#  Sections
+#    1  Variables      $mod, $alt, $bin, workspace names, mode hints
+#    2  Look           theme colours, font, borders, gaps
+#    3  Behaviour      focus, mouse, floating size limits
+#    4  Window rules   what floats, tool terminals, the dropdown, the system-info card
+#    5  Bindings       in cheatsheet order: Essentials, Focus, Move, Resize, Layout,
+#                      Workspaces, Marks, Scratchpad, Clipboard, Screenshots,
+#                      Notifications, Input, Media, Session
+#    6  Modes          resize, gaps, open, system
+#    7  Autostart      a single exec_always; bin/spark-autostart does the rest
+#    8  Overrides      ~/.config/i3/config.d/*.conf, read last
+#
+#  Cheatsheet annotations
+#    The comment line directly above a run of bindsym lines becomes one row of the
+#    Super+/ cheatsheet. Its form is "#: Category | Description | optional search words".
+#    A "#:mode Label" line names the mode block below it, and "#:hide" hides a run.
+#    Annotate anything you add, or it lands under "Other". A search finds a whole
+#    category by its name, and Enter runs the first row found, so a category holds one
+#    kind of thing (Marks and Scratchpad are two).
+#
+#  Customising
+#    - Colours come from the theme. theme.conf is generated from templates/i3-theme.conf
+#      by `spark-theme render`; switch themes with `spark-theme apply NAME` (or Super+;).
+#      Never edit theme.conf by hand.
+#    - Machine-local changes go in ~/.config/i3/config.d/*.conf (see the README there).
+#      They are read last, so their settings, colours and rules win. i3 treats a second
+#      binding for the same key as an error rather than an override, so change the
+#      built-in keys here.
+#    - The gaps below must match GAPS_INNER / GAPS_OUTER in spark.conf: zen mode and the
+#      ultrawide centring restore those values.
+#    - Check before reloading: `i3 -C -c ~/.config/i3/config` prints nothing when the
+#      config is clean. Then Super+Shift+c.
+
+
+# ── 1. Variables ─────────────────────────────────────────────────────────────────────
+
+set $mod Mod4
+set $alt Mod1
+# i3 runs commands through /bin/sh -c, which expands the ~.
+set $bin ~/spark-desktop/bin
+
+# Workspace names. Renaming one (say "1: web") is safe: the bindings use
+# "workspace number", which finds a workspace by its leading number. With WS_ICONS=on
+# (spark.conf), bin/spark-wsnames adds the icons of the apps on a workspace to a plain
+# number ("3" becomes "3 <icons>"); a name you set yourself is left alone.
+set $ws1  "1"
+set $ws2  "2"
+set $ws3  "3"
+set $ws4  "4"
+set $ws5  "5"
+set $ws6  "6"
+set $ws7  "7"
+set $ws8  "8"
+set $ws9  "9"
+set $ws10 "10"
+
+# Mode names double as the hint polybar shows while a mode is active, so they are
+# plain text (no Pango markup).
+set $mode_resize  RESIZE  h/l narrower/wider · k/j shorter/taller · shift ×5 · esc done
+set $mode_gaps    GAPS  k/j inner +/- · l/h outer +/- · 0 reset · shift+0 none · esc done
+set $mode_open    OPEN  t term · b browser · f files · F file GUI · e editor · m monitor · g gpu · c claude · d dashboard · s settings · a audio · n network · v cava · V vpn · i fetch
+set $mode_system  SYSTEM  l lock · e log out · shift+r reboot · shift+s power off · esc cancel
+
+
+# ── 2. Look ──────────────────────────────────────────────────────────────────────────
+
+# Window colours from the active theme. i3 resolves a relative include against the
+# directory of the file that contains it, so this one line works from the repo and
+# through the ~/.config/i3 link alike. Before the first `spark-theme render` the file
+# does not exist yet and i3 skips it (default colours).
+include theme.conf
+
+# Font for tab and stack titles (windows themselves have no title bar), each title
+# centred with the app's icon in front.
+font pango:JetBrainsMono Nerd Font Medium 11
+title_align center
+for_window [all] title_window_icon padding 4px
+
+# Thin borders; picom rounds the corners. With smart_borders no_gaps a lone window
+# loses its border only when its gaps are 0 (zen mode), where it would just frame
+# the screen.
+default_border pixel 2
+default_floating_border pixel 2
+smart_borders no_gaps
+
+# Inner gaps separate windows; outer gaps are added to them along the screen edges.
+# Keep in sync with GAPS_INNER / GAPS_OUTER in spark.conf.
+gaps inner 10
+gaps outer 6
+
+
+# ── 3. Behaviour ─────────────────────────────────────────────────────────────────────
+
+# Focus follows the keyboard (and clicks), not the pointer. When focus moves to
+# another monitor, the pointer jumps there too.
+focus_follows_mouse no
+mouse_warping output
+
+# A window asking for attention gets focus if its workspace is visible; otherwise it
+# turns urgent and Super+u jumps to it.
+focus_on_window_activation smart
+
+# Pressing the key of the workspace you are on takes you back where you came from.
+workspace_auto_back_and_forth yes
+
+# While a window is fullscreen, only its own dialogs pop up over it.
+popup_during_fullscreen smart
+
+# Marks (Super+m) are drawn in tab titles.
+show_marks yes
+
+# Mouse: Super+drag moves a floating window or drags a tile to a new spot (dragging
+# a tab title works too); Super+right-drag resizes a floating window.
+floating_modifier $mod
+tiling_drag modifier titlebar
+
+# Floating windows are kept between these sizes: big enough to use, small enough to
+# fit the 2560x1440 monitor, yet wide enough for the 70 % dropdown on the ultrawide.
+floating_minimum_size 200 x 100
+floating_maximum_size 2480 x 1340
+
+
+# ── 4. Window rules ──────────────────────────────────────────────────────────────────
+# Criteria are PCRE regexes, hence the anchors. (?i) also catches apps whose GTK4
+# builds report a lower-case class.
+
+# Dialogs, pop-ups and other transient windows float.
+for_window [window_type="dialog"]   floating enable
+for_window [window_type="utility"]  floating enable
+for_window [window_type="splash"]   floating enable
+for_window [window_type="menu"]     floating enable
+for_window [window_role="^(pop-up|bubble|dialog|task_dialog|Preferences|About)$"] floating enable
+
+# Small tools and prompts make poor tiles.
+for_window [class="(?i)^Pavucontrol$"]                          floating enable
+for_window [class="(?i)^Arandr$"]                               floating enable
+for_window [class="(?i)^Nm-connection-editor$"]                 floating enable
+for_window [class="(?i)^copyq$"]                                floating enable
+for_window [class="(?i)^Blueman-manager$"]                      floating enable
+for_window [class="(?i)^(Gnome-calculator|org\.gnome\.Calculator)$"] floating enable
+for_window [class="(?i)^Nvidia-settings$"]                      floating enable
+for_window [class="(?i)^Xdg-desktop-portal-gtk$"]               floating enable
+for_window [class="(?i)^Gcr-prompter$"]                         floating enable
+for_window [class="(?i)^Polkit-gnome-authentication-agent-1$"]  floating enable
+for_window [class="(?i)^Zenity$"]                               floating enable
+
+# Picture-in-picture video floats and stays on every workspace. Firefox titles it
+# "Picture-in-Picture", Chrome "Picture in picture".
+for_window [title="(?i)^Picture[- ]in[- ]Picture$"] floating enable, sticky enable
+
+# Tool terminals opened with spark_term --float (btop, nvtop, nmtui, VPN status, ...).
+for_window [instance="^spark-float$"] floating enable, resize set 60 ppt 70 ppt, move position center
+
+# The dropdown terminal (Super+`) is born hidden in the scratchpad at 70 % x 50 %;
+# bin/spark-dropdown shows and hides it with "scratchpad show".
+for_window [instance="^spark-dropdown$"] floating enable, resize set 70 ppt 50 ppt, move position center, move scratchpad
+
+# The system-info card (Super+o then i): spark-launch sizes the terminal to fit
+# spark-fetch, so it floats at its own size, centred.
+for_window [instance="^spark-fetch$"] floating enable, move position center
+
+
+# ── 5. Bindings ──────────────────────────────────────────────────────────────────────
+
+# ── Essentials
+#: Essentials | Open a terminal | alacritty shell console
+bindsym $mod+Return              exec --no-startup-id $bin/spark-launch terminal
+#: Essentials | Terminal in the focused window's directory | cwd same folder
+bindsym $mod+Shift+Return        exec --no-startup-id $bin/spark-launch terminal-here
+#: Essentials | Toggle the dropdown terminal | quake
+bindsym $mod+grave               exec --no-startup-id $bin/spark-dropdown
+#: Essentials | Keybinding cheatsheet (searchable) | help shortcuts keys
+bindsym $mod+slash               exec --no-startup-id $bin/spark-keys
+#: Essentials | Command palette (like vim's :) | actions commands ex
+bindsym $mod+semicolon           exec --no-startup-id $bin/spark-palette
+bindsym $mod+Shift+semicolon     exec --no-startup-id $bin/spark-palette
+#: Essentials | App launcher | rofi applications programs start
+bindsym $mod+d                   exec --no-startup-id rofi -show drun
+#: Essentials | Run a command | rofi shell program
+bindsym $mod+Shift+d             exec --no-startup-id rofi -show run
+#: Essentials | Switch to any window | rofi windows alt-tab
+bindsym $mod+w                   exec --no-startup-id rofi -show window
+#: Essentials | Pick a wallpaper (a preview of every style) | background style picker look
+bindsym $mod+Shift+w             exec --no-startup-id $bin/spark-wallpaper pick
+#: Essentials | Close window (like :q) | kill quit
+bindsym $mod+q                   kill
+#: Essentials | Force-kill the window's process | kill -9 sigkill frozen hung
+bindsym $mod+Shift+q             exec --no-startup-id $bin/spark-launch force-kill
+
+# ── Focus
+#: Focus | Focus left
+bindsym $mod+h                   focus left
+bindsym $mod+Left                focus left
+#: Focus | Focus down
+bindsym $mod+j                   focus down
+bindsym $mod+Down                focus down
+#: Focus | Focus up
+bindsym $mod+k                   focus up
+bindsym $mod+Up                  focus up
+#: Focus | Focus right
+bindsym $mod+l                   focus right
+bindsym $mod+Right               focus right
+#: Focus | Focus parent container
+bindsym $mod+a                   focus parent
+#: Focus | Focus child container
+bindsym $mod+Shift+a             focus child
+#: Focus | Jump to urgent window | attention
+bindsym $mod+u                   [urgent=latest] focus
+#: Focus | Toggle focus tiling ↔ floating
+bindsym $mod+Ctrl+space          focus mode_toggle
+#: Focus | Focus monitor to the left | output screen display
+bindsym $mod+comma               focus output left
+#: Focus | Focus monitor to the right | output screen display
+bindsym $mod+period              focus output right
+
+# ── Move
+#: Move | Move window left
+bindsym $mod+Shift+h             move left
+bindsym $mod+Shift+Left          move left
+#: Move | Move window down
+bindsym $mod+Shift+j             move down
+bindsym $mod+Shift+Down          move down
+#: Move | Move window up
+bindsym $mod+Shift+k             move up
+bindsym $mod+Shift+Up            move up
+#: Move | Move window right
+bindsym $mod+Shift+l             move right
+bindsym $mod+Shift+Right         move right
+#: Move | Move workspace to monitor left | output screen display
+bindsym $mod+Shift+comma         move workspace to output left
+#: Move | Move workspace to monitor right | output screen display
+bindsym $mod+Shift+period        move workspace to output right
+
+# ── Resize
+#: Resize | Narrower
+bindsym $mod+Ctrl+h              resize shrink width 40 px or 4 ppt
+#: Resize | Wider
+bindsym $mod+Ctrl+l              resize grow width 40 px or 4 ppt
+#: Resize | Shorter
+bindsym $mod+Ctrl+k              resize shrink height 40 px or 4 ppt
+#: Resize | Taller
+bindsym $mod+Ctrl+j              resize grow height 40 px or 4 ppt
+#: Resize | Resize mode
+bindsym $mod+r                   mode "$mode_resize"
+
+# ── Layout
+# The tick tells spark-autotile to keep this choice until a window opens there (it
+# would otherwise re-split along the window's longer side when focus comes back).
+#: Layout | Split side by side (next window opens right, like :vsplit) | horizontal
+bindsym $mod+v                   split h; exec --no-startup-id i3-msg -t send_tick spark:split
+#: Layout | Split stacked (next window opens below, like :split) | vertical
+bindsym $mod+s                   split v; exec --no-startup-id i3-msg -t send_tick spark:split
+#: Layout | Toggle split direction
+bindsym $mod+e                   layout toggle split; exec --no-startup-id i3-msg -t send_tick spark:split
+#: Layout | Tabbed layout | tabs
+bindsym $mod+t                   layout tabbed
+#: Layout | Stacked layout | stacking
+bindsym $mod+Shift+t             layout stacking
+#: Layout | Fullscreen | maximize
+bindsym $mod+f                   fullscreen toggle
+#: Layout | Toggle floating | float tile
+bindsym $mod+Shift+space         floating toggle
+#: Layout | Pin floating window on every workspace | sticky
+bindsym $mod+p                   sticky toggle
+#: Layout | Toggle centring of a lone window (ultrawide) | center autotile
+bindsym $mod+backslash           exec --no-startup-id $bin/spark-autotile --toggle-center
+#: Layout | Zen mode (hide bar, no gaps) | distraction free
+bindsym $mod+z                   exec --no-startup-id $bin/spark-zen
+#: Layout | Toggle the bar | polybar panel hide
+bindsym $mod+b                   exec --no-startup-id polybar-msg cmd toggle
+#: Layout | Gaps mode
+bindsym $mod+g                   mode "$mode_gaps"
+
+# ── Workspaces
+#: Workspaces | Go to workspace N | switch desktop
+bindsym $mod+1                   workspace number $ws1
+bindsym $mod+2                   workspace number $ws2
+bindsym $mod+3                   workspace number $ws3
+bindsym $mod+4                   workspace number $ws4
+bindsym $mod+5                   workspace number $ws5
+bindsym $mod+6                   workspace number $ws6
+bindsym $mod+7                   workspace number $ws7
+bindsym $mod+8                   workspace number $ws8
+bindsym $mod+9                   workspace number $ws9
+bindsym $mod+0                   workspace number $ws10
+#: Workspaces | Send window to workspace N | move
+bindsym $mod+Shift+1             move container to workspace number $ws1
+bindsym $mod+Shift+2             move container to workspace number $ws2
+bindsym $mod+Shift+3             move container to workspace number $ws3
+bindsym $mod+Shift+4             move container to workspace number $ws4
+bindsym $mod+Shift+5             move container to workspace number $ws5
+bindsym $mod+Shift+6             move container to workspace number $ws6
+bindsym $mod+Shift+7             move container to workspace number $ws7
+bindsym $mod+Shift+8             move container to workspace number $ws8
+bindsym $mod+Shift+9             move container to workspace number $ws9
+bindsym $mod+Shift+0             move container to workspace number $ws10
+#: Workspaces | Send window to workspace N and follow | move carry
+bindsym $mod+Ctrl+1              move container to workspace number $ws1; workspace number $ws1
+bindsym $mod+Ctrl+2              move container to workspace number $ws2; workspace number $ws2
+bindsym $mod+Ctrl+3              move container to workspace number $ws3; workspace number $ws3
+bindsym $mod+Ctrl+4              move container to workspace number $ws4; workspace number $ws4
+bindsym $mod+Ctrl+5              move container to workspace number $ws5; workspace number $ws5
+bindsym $mod+Ctrl+6              move container to workspace number $ws6; workspace number $ws6
+bindsym $mod+Ctrl+7              move container to workspace number $ws7; workspace number $ws7
+bindsym $mod+Ctrl+8              move container to workspace number $ws8; workspace number $ws8
+bindsym $mod+Ctrl+9              move container to workspace number $ws9; workspace number $ws9
+bindsym $mod+Ctrl+0              move container to workspace number $ws10; workspace number $ws10
+#: Workspaces | Previous workspace (like Ctrl-^) | back and forth last
+bindsym $mod+Tab                 workspace back_and_forth
+#: Workspaces | Next workspace (like ]b)
+bindsym $mod+bracketright        workspace next_on_output
+#: Workspaces | Previous workspace (like [b)
+bindsym $mod+bracketleft         workspace prev_on_output
+#: Workspaces | Carry window to next workspace | move
+bindsym $mod+Shift+bracketright  move container to workspace next_on_output; workspace next_on_output
+#: Workspaces | Carry window to previous workspace | move
+bindsym $mod+Shift+bracketleft   move container to workspace prev_on_output; workspace prev_on_output
+
+# ── Marks
+#: Marks | Mark window with a letter (like m{a-z}) | bookmark
+bindsym $mod+m                   exec --no-startup-id $bin/spark-mark set
+#: Marks | Jump to a mark (like '{a-z}) | goto bookmark
+bindsym $mod+apostrophe          exec --no-startup-id $bin/spark-mark goto
+#: Marks | Swap window with a mark | exchange
+bindsym $mod+Shift+m             exec --no-startup-id $bin/spark-mark swap
+
+# ── Scratchpad
+#: Scratchpad | Show or cycle the scratchpad | hidden
+bindsym $mod+minus               scratchpad show
+#: Scratchpad | Send window to the scratchpad | hide
+bindsym $mod+Shift+minus         move scratchpad
+
+# ── Clipboard
+#: Clipboard | Clipboard history (registers) | copyq paste
+bindsym $mod+c                   exec --no-startup-id $bin/spark-clip
+
+# ── Screenshots
+# Screenshot keys fire on key release: maim and slop need the keyboard and pointer,
+# which i3 holds while the key is down.
+#: Screenshots | Screenshot the screen (file + clipboard) | print capture
+bindsym --release Print          exec --no-startup-id $bin/spark-shot full
+#: Screenshots | Screenshot a region | print capture area select
+bindsym --release Shift+Print    exec --no-startup-id $bin/spark-shot region
+#: Screenshots | Screenshot the focused window | print capture
+bindsym --release $mod+Print     exec --no-startup-id $bin/spark-shot window
+#: Screenshots | Yank a region to the clipboard | copy area
+bindsym --release $mod+y         exec --no-startup-id $bin/spark-shot region --clip
+#: Screenshots | Yank the window to the clipboard | copy
+bindsym --release $mod+Shift+y   exec --no-startup-id $bin/spark-shot window --clip
+
+# ── Notifications
+#: Notifications | Dismiss notification | dunst close
+bindsym $mod+n                   exec --no-startup-id dunstctl close
+#: Notifications | Dismiss all | dunst close clear
+bindsym $mod+Shift+n             exec --no-startup-id dunstctl close-all
+#: Notifications | Bring back the last notification | dunst history
+bindsym $mod+Ctrl+n              exec --no-startup-id dunstctl history-pop
+#: Notifications | Toggle do-not-disturb | dnd pause quiet
+bindsym $mod+$alt+n              exec --no-startup-id $bin/spark-dnd toggle
+
+# ── Input
+#: Input | Switch input method (EN ↔ your second input source) | ime ibus mozc japanese persian language keyboard layout
+bindsym $mod+space               exec --no-startup-id $bin/spark-ime toggle
+
+# ── Media
+# Super+F10..F12 stand in for keyboards without media keys. spark-osd runs wpctl, then
+# shows the new level as a small card (quiet when there is no audio device).
+#: Media | Volume up (shows the level) | audio sound louder osd
+bindsym XF86AudioRaiseVolume     exec --no-startup-id $bin/spark-osd volume up
+bindsym $mod+F12                 exec --no-startup-id $bin/spark-osd volume up
+#: Media | Volume down | audio sound quieter osd
+bindsym XF86AudioLowerVolume     exec --no-startup-id $bin/spark-osd volume down
+bindsym $mod+F11                 exec --no-startup-id $bin/spark-osd volume down
+#: Media | Mute | audio sound silence osd
+bindsym XF86AudioMute            exec --no-startup-id $bin/spark-osd volume mute
+bindsym $mod+F10                 exec --no-startup-id $bin/spark-osd volume mute
+#: Media | Mute microphone | mic audio osd
+bindsym XF86AudioMicMute         exec --no-startup-id $bin/spark-osd volume mic-mute
+#: Media | Play/pause | music player
+bindsym XF86AudioPlay            exec --no-startup-id playerctl play-pause
+#: Media | Next track | music player
+bindsym XF86AudioNext            exec --no-startup-id playerctl next
+#: Media | Previous track | music player
+bindsym XF86AudioPrev            exec --no-startup-id playerctl previous
+
+# ── Session
+#: Session | Open mode: launch an app with one key | apps launcher
+bindsym $mod+o                   mode "$mode_open"
+# (above System mode, whose description also says "lock": a search finds this one first)
+#: Session | Lock the screen now | i3lock
+bindsym $mod+Shift+x             exec --no-startup-id $bin/spark-lock
+#: Session | System mode: lock / log out / reboot / power off | shutdown restart exit
+bindsym $mod+x                   mode "$mode_system"
+#: Session | Re-detect monitors | display xrandr screen hotplug
+bindsym $mod+Shift+p             exec --no-startup-id $bin/spark-display auto
+#: Session | Reload i3 config | refresh
+bindsym $mod+Shift+c             reload
+#: Session | Restart i3 in place (keeps windows)
+bindsym $mod+Shift+r             restart
+# Needs no menu or terminal, so it works blind when the compositor breaks the screen.
+#: Session | Compositor off (black or frozen screen) | picom rescue garbled
+bindsym $mod+Shift+Escape        exec --no-startup-id $bin/spark-compositor off
+# spark-session takes the power button from logind (which would power off at once) and
+# i3 asks first instead, as GNOME does.
+#: Session | Power button: power off (asks first) | shutdown poweroff
+bindsym XF86PowerOff             exec --no-startup-id $bin/spark-power poweroff
+
+
+# ── 6. Modes ─────────────────────────────────────────────────────────────────────────
+# Each mode's name is its hint in the bar. Esc, Enter or Ctrl+[ (vim's Esc) leaves.
+
+#:mode Resize
+mode "$mode_resize" {
+    #: Resize mode | Narrower
+    bindsym h                 resize shrink width 10 px or 2 ppt
+    bindsym Left              resize shrink width 10 px or 2 ppt
+    #: Resize mode | Wider
+    bindsym l                 resize grow width 10 px or 2 ppt
+    bindsym Right             resize grow width 10 px or 2 ppt
+    #: Resize mode | Shorter
+    bindsym k                 resize shrink height 10 px or 2 ppt
+    bindsym Up                resize shrink height 10 px or 2 ppt
+    #: Resize mode | Taller
+    bindsym j                 resize grow height 10 px or 2 ppt
+    bindsym Down              resize grow height 10 px or 2 ppt
+    #: Resize mode | Narrower ×5
+    bindsym Shift+h           resize shrink width 50 px or 10 ppt
+    #: Resize mode | Wider ×5
+    bindsym Shift+l           resize grow width 50 px or 10 ppt
+    #: Resize mode | Shorter ×5
+    bindsym Shift+k           resize shrink height 50 px or 10 ppt
+    #: Resize mode | Taller ×5
+    bindsym Shift+j           resize grow height 50 px or 10 ppt
+    #: Resize mode | Done
+    bindsym Escape            mode "default"
+    bindsym Return            mode "default"
+    bindsym Ctrl+bracketleft  mode "default"
+}
+
+#:mode Gaps
+mode "$mode_gaps" {
+    #: Gaps mode | Inner gaps +4 px
+    bindsym k                 gaps inner current plus 4
+    #: Gaps mode | Inner gaps -4 px
+    bindsym j                 gaps inner current minus 4
+    #: Gaps mode | Outer gaps +4 px
+    bindsym l                 gaps outer current plus 4
+    #: Gaps mode | Outer gaps -4 px
+    bindsym h                 gaps outer current minus 4
+    # the tick lets spark-autotile centre a lone window on the ultrawide again
+    #: Gaps mode | Reset gaps (inner 10, outer 6)
+    bindsym 0                 gaps inner current set 10; gaps outer current set 6; exec --no-startup-id i3-msg -t send_tick spark:center
+    #: Gaps mode | No gaps
+    bindsym Shift+0           gaps inner current set 0; gaps outer current set 0
+    #: Gaps mode | Done
+    bindsym Escape            mode "default"
+    bindsym Return            mode "default"
+    bindsym Ctrl+bracketleft  mode "default"
+}
+
+#:mode Open
+mode "$mode_open" {
+    #: Open mode | Terminal
+    bindsym t                 exec --no-startup-id $bin/spark-launch terminal; mode "default"
+    #: Open mode | Browser
+    bindsym b                 exec --no-startup-id $bin/spark-launch browser; mode "default"
+    #: Open mode | Files (ranger)
+    bindsym f                 exec --no-startup-id $bin/spark-launch files; mode "default"
+    #: Open mode | Files (GUI file manager) | nautilus
+    bindsym Shift+f           exec --no-startup-id $bin/spark-launch files-gui; mode "default"
+    #: Open mode | Editor | vim
+    bindsym e                 exec --no-startup-id $bin/spark-launch editor; mode "default"
+    #: Open mode | System monitor (btop) | cpu memory processes
+    bindsym m                 exec --no-startup-id $bin/spark-launch monitor; mode "default"
+    #: Open mode | GPU monitor | nvtop nvidia-smi
+    bindsym g                 exec --no-startup-id $bin/spark-launch gpu; mode "default"
+    #: Open mode | Claude
+    bindsym c                 exec --no-startup-id $bin/spark-launch claude; mode "default"
+    #: Open mode | DGX Dashboard | localhost 11000 jupyter updates
+    bindsym d                 exec --no-startup-id $bin/spark-launch dashboard; mode "default"
+    #: Open mode | Settings | gnome control center
+    bindsym s                 exec --no-startup-id $bin/spark-launch settings; mode "default"
+    #: Open mode | Audio mixer | pavucontrol sound volume
+    bindsym a                 exec --no-startup-id $bin/spark-launch audio; mode "default"
+    #: Open mode | Network (nmtui) | wifi
+    bindsym n                 exec --no-startup-id $bin/spark-launch network; mode "default"
+    #: Open mode | Audio visualizer (cava) | music spectrum bars
+    bindsym v                 exec --no-startup-id $bin/spark-launch visualizer; mode "default"
+    #: Open mode | VPN status | globalprotect
+    bindsym Shift+v           exec --no-startup-id $bin/spark-launch vpn-status; mode "default"
+    #: Open mode | System info (spark-fetch) | neofetch fastfetch about specs
+    bindsym i                 exec --no-startup-id $bin/spark-launch fetch; mode "default"
+    #: Open mode | Cancel
+    bindsym Escape            mode "default"
+    bindsym Return            mode "default"
+    bindsym Ctrl+bracketleft  mode "default"
+}
+
+#:mode System
+mode "$mode_system" {
+    #: System mode | Lock the screen
+    bindsym l                 exec --no-startup-id $bin/spark-lock; mode "default"
+    #: System mode | Log out (asks first)
+    bindsym e                 exec --no-startup-id $bin/spark-power logout; mode "default"
+    #: System mode | Reboot (asks first) | restart
+    bindsym Shift+r           exec --no-startup-id $bin/spark-power reboot; mode "default"
+    #: System mode | Power off (asks first) | shutdown
+    bindsym Shift+s           exec --no-startup-id $bin/spark-power poweroff; mode "default"
+    #: System mode | Cancel
+    bindsym Escape            mode "default"
+    bindsym Return            mode "default"
+    bindsym Ctrl+bracketleft  mode "default"
+}
+
+
+# ── 7. Autostart ─────────────────────────────────────────────────────────────────────
+# i3 4.23 runs exec_always when it starts and on restart (Super+Shift+r), but not
+# on reload. spark-autostart does the full session start once per i3 instance and
+# only re-applies settings on later runs.
+exec_always --no-startup-id $bin/spark-autostart
+
+
+# ── 8. Local overrides ───────────────────────────────────────────────────────────────
+# Last, so that their settings win. A glob that matches nothing is skipped quietly.
+include ~/.config/i3/config.d/*.conf

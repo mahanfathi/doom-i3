@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- An excerpt of ibus 1.5.29's /usr/share/ibus/component/simple.xml (Ubuntu 24.04): the
+     XKB engines lint maps GNOME's input sources to (bin/spark-ime engines, IME_ENGINES=auto).
+     Trimmed to the elements that matter; the order is the original's. -->
+<component>
+    <name>org.freedesktop.IBus.Simple</name>
+    <description>A table based simple engine</description>
+    <exec>/usr/libexec/ibus-engine-simple</exec>
+    <version>1.5.29-rc2.20231109</version>
+    <engines>
+        <engine>
+            <name>xkb:be::deu</name>
+            <language>de</language>
+            <layout>be</layout>
+            <longname>Belgian</longname>
+        </engine>
+        <engine>
+            <name>xkb:be::nld</name>
+            <language>nl</language>
+            <layout>be</layout>
+            <longname>Belgian</longname>
+        </engine>
+        <engine>
+            <name>xkb:us::eng</name>
+            <language>en</language>
+            <layout>us</layout>
+            <longname>English (US)</longname>
+        </engine>
+        <engine>
+            <name>xkb:us:dvorak:eng</name>
+            <language>en</language>
+            <layout>us</layout>
+            <layout_variant>dvorak</layout_variant>
+            <longname>English (Dvorak)</longname>
+        </engine>
+        <engine>
+            <name>xkb:de::deu</name>
+            <language>de</language>
+            <layout>de</layout>
+            <longname>German</longname>
+        </engine>
+        <engine>
+            <name>xkb:de:nodeadkeys:deu</name>
+            <language>de</language>
+            <layout>de</layout>
+            <layout_variant>nodeadkeys</layout_variant>
+            <longname>German (no dead keys)</longname>
+        </engine>
+        <engine>
+            <name>xkb:ir::fas</name>
+            <language>fa</language>
+            <layout>ir</layout>
+            <longname>Persian</longname>
+        </engine>
+        <engine>
+            <name>xkb:ir:pes_keypad:fas</name>
+            <language>fa</language>
+            <layout>ir</layout>
+            <layout_variant>pes_keypad</layout_variant>
+            <longname>Persian (with Persian keypad)</longname>
+        </engine>
+    </engines>
+</component>

@@ -1,0 +1,89 @@
+/* wallpaper.rasi: the wallpaper picker (`spark-wallpaper pick`).
+ *
+ * A grid of preview cards on top of spark.rasi, a sibling of themes.rasi. spark-wallpaper
+ * renders every style in the current theme and layout, crops a square around each one's
+ * focal point, rounds its corners and caches it in ~/.cache/spark-desktop/thumbs/; rofi
+ * gets the card as the row's icon, with the style's name under it. A theme made from a
+ * picture adds an "image" card. The style on screen is rofi's "active" row (accent2 name).
+ * Keys: arrows, Ctrl+h/l, Tab or Ctrl+j/k move; type to filter; Enter applies; Esc closes.
+ */
+
+@import "spark.rasi"
+
+window {
+    /* 3 cards of 256 px (232 px picture + 2 x 10 px padding + 2 x 2 px border), 2 gaps of
+     * 16 px, the window's padding (2 x 20 px) and border (2 x 2 px): 844 px. The sizes in
+     * this file add up to it; change them together (CARD_PX in bin/spark-wallpaper-gen.py
+     * is the picture's size). For one row of N cards the sum is N x 256 + (N - 1) x 16 + 44
+     * px, but only the caller knows N: with fixed-height false rofi 1.7.5 still reserves
+     * MIN(lines, number of cards) rows, not the rows the cards fill, so a fixed 5-column
+     * strip here would leave an empty band under five cards (lines 2) or hide a sixth
+     * (lines 1). */
+    width:    844px;
+    padding:  20px;
+    children: [ mainbox ];
+}
+
+mainbox {
+    spacing:  16px;
+    children: [ inputbar, listview, message ];
+}
+
+textbox-prompt-icon {
+    content: "󰸉";   /* nf-md-wallpaper */
+}
+
+entry {
+    placeholder: "Filter styles…";
+}
+
+counter {
+    enabled: false;   /* six cards at most: "2/6" says nothing */
+}
+
+/* ---- the grid --------------------------------------------------------------------- */
+
+listview {
+    columns:       3;
+    lines:         2;            /* five styles (six with a theme picture): one page */
+    flow:          horizontal;   /* left to right, then the next row */
+    fixed-columns: true;         /* filtering never stretches the cards */
+    fixed-height:  false;        /* a short filtered list: no empty band */
+    dynamic:       true;
+    spacing:       16px;
+    scrollbar:     false;
+    cycle:         true;
+}
+
+element {
+    orientation:      vertical;
+    children:         [ element-icon, element-text ];
+    padding:          10px 10px 9px 10px;
+    spacing:          9px;
+    border:           2px solid;
+    border-color:     transparent;
+    border-radius:    22px;      /* the card's 12 px corner plus the 10 px padding */
+    background-color: transparent;
+}
+
+element normal.normal, element alternate.normal,
+element normal.active, element alternate.active {
+    background-color: transparent;
+    border-color:     transparent;
+}
+
+element selected.normal,
+element selected.active {
+    background-color: @accent-soft;
+    border-color:     @accent;
+}
+
+element-icon {
+    size:             232px;     /* = CARD_PX: drawn 1:1, never rescaled */
+    horizontal-align: 0.5;
+}
+
+element-text {
+    horizontal-align: 0.5;
+    vertical-align:   0.5;
+}

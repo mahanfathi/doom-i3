@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Test shim for rofi (scenario.sh puts it first on PATH, container only).
+# Runs the real rofi unchanged and appends one record per call to $SPARK_TEST_LOG/rofi.log:
+# argv, exit status, and what went to stderr (rofi's warnings plus anything the mode
+# script printed there, e.g. a Python traceback). stdin and stdout pass straight through,
+# so -dmenu and script modes behave exactly as without the shim.
+# (Error dialogs are not visible here: rofi draws them instead of the menu, and
+# scenario.sh spots them by the window title, which is then plain "rofi".)
+self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+real=""
+IFS=: read -ra path_dirs <<<"${PATH:-/usr/bin}"
+for d in "${path_dirs[@]}"; do
+  [ "$d" = "$self_dir" ] && continue
+  if [ -x "$d/rofi" ]; then real="$d/rofi"; break; fi
+done
+real="${real:-/usr/bin/rofi}"
+log="${SPARK_TEST_LOG:-${TMPDIR:-/tmp}}/rofi.log"
+err="$(mktemp "${TMPDIR:-/tmp}/rofi-shim.XXXXXX")"
+
+"$real" "$@" 2>"$err"
+rc=$?
+
+{
+  printf '=== %s rofi' "$(date +%T.%3N)"
+  printf ' %q' "$@"
+  printf '\n--- exit %s\n' "$rc"
+  # Icons rofi could not decode (an image without an SVG pixbuf loader fails every SVG
+  # icon): count them, don't list them.
+  icons=$(grep -c 'IconFetcher-WARNING.*Failed to load image' "$err")
+  [ "$icons" -gt 0 ] && echo "--- $icons icon(s) not decoded (no SVG loader in this image?)"
+  grep -vE 'IconFetcher-WARNING.*Failed to load image|^\s*$' "$err" | head -n 60
+} >>"$log" 2>/dev/null
+rm -f "$err"
+exit "$rc"

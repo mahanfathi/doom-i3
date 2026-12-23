@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Test shim for wpctl (scenario.sh puts it first on PATH, container only; lint does not, so
+# lint still sees the no-audio case). The container has no PipeWire, so this fakes one
+# default sink and one default source: enough for the volume keys' on-screen card
+# (bin/spark-osd) to be driven end to end. Levels live in $XDG_RUNTIME_DIR/wpctl-shim/ and
+# each call is logged to $SPARK_TEST_LOG/wpctl.log. Understands what spark-osd uses:
+#   get-volume TARGET | set-volume [-l LIMIT] TARGET 5%+|5%-|50%|0.5 | set-mute TARGET 0|1|toggle
+log="${SPARK_TEST_LOG:-${TMPDIR:-/tmp}}/wpctl.log"
+printf '%s wpctl %s\n' "$(date +%T.%3N)" "$*" >>"$log" 2>/dev/null
+dir="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/wpctl-shim"
+mkdir -p "$dir" || exit 1
+[ -f "$dir/sink" ] || echo "0.45 0" >"$dir/sink"
+[ -f "$dir/source" ] || echo "0.80 0" >"$dir/source"
+
+state() {  # state TARGET → the file that holds "LEVEL MUTED" for it
+  case "$1" in
+    *SOURCE*) echo "$dir/source" ;;
+    *SINK*) echo "$dir/sink" ;;
+    *) return 1 ;;
+  esac
+}
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  get-volume)
+    f=$(state "${1:-}") || { echo "Object not found" >&2; exit 1; }
+    read -r v m <"$f"
+    if [ "$m" = 1 ]; then echo "Volume: $v [MUTED]"; else echo "Volume: $v"; fi ;;
+  set-volume)
+    limit=9
+    if [ "${1:-}" = -l ]; then limit="${2:-9}"; shift 2; fi
+    f=$(state "${1:-}") || { echo "Object not found" >&2; exit 1; }
+    read -r v m <"$f"
+    v=$(awk -v v="$v" -v s="${2:-}" -v l="$limit" 'BEGIN {
+      if (s ~ /%[+-]$/) { n = substr(s, 1, length(s) - 2) / 100; if (s ~ /-$/) n = -n; v += n }
+      else if (s ~ /%$/) v = substr(s, 1, length(s) - 1) / 100
+      else v = s + 0
+      if (v < 0) v = 0
+      if (v > l) v = l
+      printf "%.2f", v }')
+    echo "$v $m" >"$f" ;;
+  set-mute)
+    f=$(state "${1:-}") || { echo "Object not found" >&2; exit 1; }
+    read -r v m <"$f"
+    case "${2:-}" in
+      toggle) m=$((1 - m)) ;;
+      1) m=1 ;;
+      0) m=0 ;;
+      *) echo "wpctl (shim): set-mute takes 0, 1 or toggle" >&2; exit 1 ;;
+    esac
+    echo "$v $m" >"$f" ;;
+  status) printf 'PipeWire (test shim)\n Audio\n  Sinks:\n  *   1. Fake sink [vol: %s]\n' "$(cut -d' ' -f1 "$dir/sink")" ;;
+  *) echo "wpctl (test shim): unsupported command '$cmd'" >&2; exit 1 ;;
+esac

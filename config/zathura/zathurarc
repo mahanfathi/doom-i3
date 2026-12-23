@@ -1,0 +1,34 @@
+# spark-desktop: zathura 0.5 config (see zathurarc(5)).
+# Colours live in `theme`, rendered by spark-theme from templates/zathura-theme.
+include theme
+
+set font                     "JetBrainsMono Nerd Font 11"
+set guioptions               s
+set statusbar-h-padding      12
+set statusbar-v-padding      6
+set statusbar-home-tilde     true
+set window-title-basename    true
+set page-padding             4
+
+# Mouse selections go straight to the clipboard (Ctrl+V anywhere), not PRIMARY.
+set selection-clipboard      clipboard
+
+# Dark pages by default, keeping hues so charts and links stay readable; `i` flips
+# back to the original colours (photos look best that way). recolor-reverse-video
+# is left off on purpose: in 0.5.4 it restores images in misplaced rectangles,
+# leaving white patches on the dark page.
+set recolor                  true
+set recolor-keephue          true
+
+set scroll-page-aware        true
+set incremental-search       true
+
+# Half-page scrolling like vim, in normal and fullscreen mode alike.
+map <C-d> scroll half-down
+map <C-u> scroll half-up
+map [fullscreen] <C-d> scroll half-down
+map [fullscreen] <C-u> scroll half-up
+
+# `i` toggles recolouring (dark mode), as `<C-r>` does by default.
+map i recolor
+map [fullscreen] i recolor

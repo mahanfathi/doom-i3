@@ -1,0 +1,206 @@
+# Canonical keymap: docs/DESIGN.md section 7, checked against config/i3/config by
+# `test/checks.py keymap` (lint check "keymap"). Columns are separated by " :: ":
+#
+#   MODE :: KEYS :: I3 COMMAND [:: FLAGS]
+#
+# MODE is "default" or a mode variable. KEYS are the keys of one cheatsheet row,
+# separated by " | " (each one must be bound); "A ~ B" accepts either spelling of one
+# key. Accepted alternative commands are separated by " || ". FLAGS: "release" means
+# the key must be bound with `bindsym --release`.
+# "@set :: NAME :: VALUE" is the expected value of an i3 variable and "@line :: TEXT" a
+# line that must appear in the config. Everything is compared after variable expansion,
+# with `,`/`;` and quoting normalised. Keep this file in step with DESIGN.md section 7.
+
+@set :: $mod :: Mod4
+@set :: $alt :: Mod1
+@set :: $bin :: ~/spark-desktop/bin
+@set :: $mode_resize :: RESIZE  h/l narrower/wider · k/j shorter/taller · shift ×5 · esc done
+@set :: $mode_gaps :: GAPS  k/j inner +/- · l/h outer +/- · 0 reset · shift+0 none · esc done
+@set :: $mode_open :: OPEN  t term · b browser · f files · F file GUI · e editor · m monitor · g gpu · c claude · d dashboard · s settings · a audio · n network · v cava · V vpn · i fetch
+@set :: $mode_system :: SYSTEM  l lock · e log out · shift+r reboot · shift+s power off · esc cancel
+@line :: floating_modifier $mod
+@line :: tiling_drag modifier titlebar
+
+# --- Essentials
+default :: $mod+Return :: exec --no-startup-id $bin/spark-launch terminal
+default :: $mod+Shift+Return :: exec --no-startup-id $bin/spark-launch terminal-here
+default :: $mod+grave :: exec --no-startup-id $bin/spark-dropdown
+default :: $mod+slash :: exec --no-startup-id $bin/spark-keys
+default :: $mod+semicolon | $mod+Shift+semicolon ~ $mod+colon :: exec --no-startup-id $bin/spark-palette
+default :: $mod+d :: exec --no-startup-id rofi -show drun
+default :: $mod+Shift+d :: exec --no-startup-id rofi -show run
+default :: $mod+w :: exec --no-startup-id rofi -show window
+default :: $mod+Shift+w :: exec --no-startup-id $bin/spark-wallpaper pick
+default :: $mod+q :: kill
+default :: $mod+Shift+q :: exec --no-startup-id $bin/spark-launch force-kill
+
+# --- Focus
+default :: $mod+h | $mod+Left :: focus left
+default :: $mod+j | $mod+Down :: focus down
+default :: $mod+k | $mod+Up :: focus up
+default :: $mod+l | $mod+Right :: focus right
+default :: $mod+a :: focus parent
+default :: $mod+Shift+a :: focus child
+default :: $mod+u :: [urgent=latest] focus
+default :: $mod+Ctrl+space :: focus mode_toggle
+default :: $mod+comma :: focus output left
+default :: $mod+period :: focus output right
+
+# --- Move
+default :: $mod+Shift+h | $mod+Shift+Left :: move left
+default :: $mod+Shift+j | $mod+Shift+Down :: move down
+default :: $mod+Shift+k | $mod+Shift+Up :: move up
+default :: $mod+Shift+l | $mod+Shift+Right :: move right
+default :: $mod+Shift+comma ~ $mod+less :: move workspace to output left
+default :: $mod+Shift+period ~ $mod+greater :: move workspace to output right
+
+# --- Resize
+default :: $mod+Ctrl+h :: resize shrink width 40 px or 4 ppt
+default :: $mod+Ctrl+l :: resize grow width 40 px or 4 ppt
+default :: $mod+Ctrl+k :: resize shrink height 40 px or 4 ppt
+default :: $mod+Ctrl+j :: resize grow height 40 px or 4 ppt
+default :: $mod+r :: mode "$mode_resize"
+
+# --- Layout
+# (the tick makes spark-autotile keep an explicit split until a window opens there)
+default :: $mod+v :: split h; exec --no-startup-id i3-msg -t send_tick spark:split
+default :: $mod+s :: split v; exec --no-startup-id i3-msg -t send_tick spark:split
+default :: $mod+e :: layout toggle split; exec --no-startup-id i3-msg -t send_tick spark:split
+default :: $mod+t :: layout tabbed
+default :: $mod+Shift+t :: layout stacking
+default :: $mod+f :: fullscreen toggle
+default :: $mod+Shift+space :: floating toggle
+default :: $mod+p :: sticky toggle
+default :: $mod+backslash :: exec --no-startup-id $bin/spark-autotile --toggle-center
+default :: $mod+z :: exec --no-startup-id $bin/spark-zen
+default :: $mod+b :: exec --no-startup-id polybar-msg cmd toggle
+default :: $mod+g :: mode "$mode_gaps"
+
+# --- Workspaces
+default :: $mod+1 :: workspace number 1
+default :: $mod+2 :: workspace number 2
+default :: $mod+3 :: workspace number 3
+default :: $mod+4 :: workspace number 4
+default :: $mod+5 :: workspace number 5
+default :: $mod+6 :: workspace number 6
+default :: $mod+7 :: workspace number 7
+default :: $mod+8 :: workspace number 8
+default :: $mod+9 :: workspace number 9
+default :: $mod+0 :: workspace number 10
+default :: $mod+Shift+1 ~ $mod+exclam :: move container to workspace number 1
+default :: $mod+Shift+2 ~ $mod+at :: move container to workspace number 2
+default :: $mod+Shift+3 ~ $mod+numbersign :: move container to workspace number 3
+default :: $mod+Shift+4 ~ $mod+dollar :: move container to workspace number 4
+default :: $mod+Shift+5 ~ $mod+percent :: move container to workspace number 5
+default :: $mod+Shift+6 ~ $mod+asciicircum :: move container to workspace number 6
+default :: $mod+Shift+7 ~ $mod+ampersand :: move container to workspace number 7
+default :: $mod+Shift+8 ~ $mod+asterisk :: move container to workspace number 8
+default :: $mod+Shift+9 ~ $mod+parenleft :: move container to workspace number 9
+default :: $mod+Shift+0 ~ $mod+parenright :: move container to workspace number 10
+default :: $mod+Ctrl+1 :: move container to workspace number 1; workspace number 1
+default :: $mod+Ctrl+2 :: move container to workspace number 2; workspace number 2
+default :: $mod+Ctrl+3 :: move container to workspace number 3; workspace number 3
+default :: $mod+Ctrl+4 :: move container to workspace number 4; workspace number 4
+default :: $mod+Ctrl+5 :: move container to workspace number 5; workspace number 5
+default :: $mod+Ctrl+6 :: move container to workspace number 6; workspace number 6
+default :: $mod+Ctrl+7 :: move container to workspace number 7; workspace number 7
+default :: $mod+Ctrl+8 :: move container to workspace number 8; workspace number 8
+default :: $mod+Ctrl+9 :: move container to workspace number 9; workspace number 9
+default :: $mod+Ctrl+0 :: move container to workspace number 10; workspace number 10
+default :: $mod+Tab :: workspace back_and_forth
+default :: $mod+bracketright :: workspace next_on_output
+default :: $mod+bracketleft :: workspace prev_on_output
+default :: $mod+Shift+bracketright ~ $mod+braceright :: move container to workspace next_on_output; workspace next_on_output
+default :: $mod+Shift+bracketleft ~ $mod+braceleft :: move container to workspace prev_on_output; workspace prev_on_output
+
+# --- Marks
+default :: $mod+m :: exec --no-startup-id $bin/spark-mark set
+default :: $mod+apostrophe :: exec --no-startup-id $bin/spark-mark goto
+default :: $mod+Shift+m :: exec --no-startup-id $bin/spark-mark swap
+
+# --- Scratchpad
+default :: $mod+minus :: scratchpad show
+default :: $mod+Shift+minus ~ $mod+underscore :: move scratchpad
+
+# --- Clipboard
+default :: $mod+c :: exec --no-startup-id $bin/spark-clip
+
+# --- Screenshots (screenshot keys use bindsym --release)
+default :: Print :: exec --no-startup-id $bin/spark-shot full :: release
+default :: Shift+Print :: exec --no-startup-id $bin/spark-shot region :: release
+default :: $mod+Print :: exec --no-startup-id $bin/spark-shot window :: release
+default :: $mod+y :: exec --no-startup-id $bin/spark-shot region --clip :: release
+default :: $mod+Shift+y :: exec --no-startup-id $bin/spark-shot window --clip :: release
+
+# --- Notifications
+default :: $mod+n :: exec --no-startup-id dunstctl close
+default :: $mod+Shift+n :: exec --no-startup-id dunstctl close-all
+default :: $mod+Ctrl+n :: exec --no-startup-id dunstctl history-pop
+default :: $mod+$alt+n :: exec --no-startup-id $bin/spark-dnd toggle
+
+# --- Input
+default :: $mod+space :: exec --no-startup-id $bin/spark-ime toggle
+
+# --- Media
+default :: XF86AudioRaiseVolume | $mod+F12 :: exec --no-startup-id $bin/spark-osd volume up
+default :: XF86AudioLowerVolume | $mod+F11 :: exec --no-startup-id $bin/spark-osd volume down
+default :: XF86AudioMute | $mod+F10 :: exec --no-startup-id $bin/spark-osd volume mute
+default :: XF86AudioMicMute :: exec --no-startup-id $bin/spark-osd volume mic-mute
+default :: XF86AudioPlay :: exec --no-startup-id playerctl play-pause
+default :: XF86AudioNext :: exec --no-startup-id playerctl next
+default :: XF86AudioPrev :: exec --no-startup-id playerctl previous
+
+# --- Session
+default :: $mod+o :: mode "$mode_open"
+default :: $mod+x :: mode "$mode_system"
+default :: $mod+Shift+x :: exec --no-startup-id $bin/spark-lock
+default :: $mod+Shift+p :: exec --no-startup-id $bin/spark-display auto
+default :: $mod+Shift+c :: reload
+default :: $mod+Shift+r :: restart
+default :: $mod+Shift+Escape :: exec --no-startup-id $bin/spark-compositor off
+default :: XF86PowerOff :: exec --no-startup-id $bin/spark-power poweroff
+
+# --- Resize mode
+$mode_resize :: h | Left :: resize shrink width 10 px or 2 ppt
+$mode_resize :: l | Right :: resize grow width 10 px or 2 ppt
+$mode_resize :: k | Up :: resize shrink height 10 px or 2 ppt
+$mode_resize :: j | Down :: resize grow height 10 px or 2 ppt
+$mode_resize :: Shift+h :: resize shrink width 50 px or 10 ppt
+$mode_resize :: Shift+l :: resize grow width 50 px or 10 ppt
+$mode_resize :: Shift+k :: resize shrink height 50 px or 10 ppt
+$mode_resize :: Shift+j :: resize grow height 50 px or 10 ppt
+$mode_resize :: Escape | Return | Ctrl+bracketleft :: mode "default"
+
+# --- Gaps mode
+$mode_gaps :: k :: gaps inner current plus 4
+$mode_gaps :: j :: gaps inner current minus 4
+$mode_gaps :: l :: gaps outer current plus 4
+$mode_gaps :: h :: gaps outer current minus 4
+$mode_gaps :: 0 :: gaps inner current set 10; gaps outer current set 6; exec --no-startup-id i3-msg -t send_tick spark:center
+$mode_gaps :: Shift+0 ~ Shift+parenright ~ parenright :: gaps inner current set 0; gaps outer current set 0 || gaps outer current set 0; gaps inner current set 0
+$mode_gaps :: Escape | Return | Ctrl+bracketleft :: mode "default"
+
+# --- Open mode
+$mode_open :: t :: exec --no-startup-id $bin/spark-launch terminal; mode "default"
+$mode_open :: b :: exec --no-startup-id $bin/spark-launch browser; mode "default"
+$mode_open :: f :: exec --no-startup-id $bin/spark-launch files; mode "default"
+$mode_open :: Shift+f :: exec --no-startup-id $bin/spark-launch files-gui; mode "default"
+$mode_open :: e :: exec --no-startup-id $bin/spark-launch editor; mode "default"
+$mode_open :: m :: exec --no-startup-id $bin/spark-launch monitor; mode "default"
+$mode_open :: g :: exec --no-startup-id $bin/spark-launch gpu; mode "default"
+$mode_open :: c :: exec --no-startup-id $bin/spark-launch claude; mode "default"
+$mode_open :: d :: exec --no-startup-id $bin/spark-launch dashboard; mode "default"
+$mode_open :: s :: exec --no-startup-id $bin/spark-launch settings; mode "default"
+$mode_open :: a :: exec --no-startup-id $bin/spark-launch audio; mode "default"
+$mode_open :: n :: exec --no-startup-id $bin/spark-launch network; mode "default"
+$mode_open :: v :: exec --no-startup-id $bin/spark-launch visualizer; mode "default"
+$mode_open :: Shift+v :: exec --no-startup-id $bin/spark-launch vpn-status; mode "default"
+$mode_open :: i :: exec --no-startup-id $bin/spark-launch fetch; mode "default"
+$mode_open :: Escape | Return | Ctrl+bracketleft :: mode "default"
+
+# --- System mode (spark-power asks before log out, reboot and power off)
+$mode_system :: l :: exec --no-startup-id $bin/spark-lock; mode "default"
+$mode_system :: e :: exec --no-startup-id $bin/spark-power logout; mode "default"
+$mode_system :: Shift+r :: exec --no-startup-id $bin/spark-power reboot; mode "default"
+$mode_system :: Shift+s :: exec --no-startup-id $bin/spark-power poweroff; mode "default"
+$mode_system :: Escape | Return | Ctrl+bracketleft :: mode "default"

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Test shim for picom (scenario.sh puts it first on PATH, container only).
+# Under Xvfb, picom's glx backend runs on Mesa llvmpipe, which (1) draws rofi with red and
+# blue swapped, because Mesa offers BGR-ordered 32-bit visuals and rofi picks one, and
+# (2) leaves a relaunched polybar window blank until something else redraws it. Neither
+# happens with NVIDIA's GLX. So the scenario runs picom with the xrender backend and the
+# config otherwise unchanged; lint.sh still checks picom.conf with its glx backend.
+# SPARK_TEST_PICOM_BACKEND=glx runs the raw backend instead. Calls are logged to
+# $SPARK_TEST_LOG/picom.log.
+# Only the apt picom comes through here: spark-compositor starts the vendored v13
+# (vendor/bin/picom) by its path and takes the backend from SPARK_TEST_PICOM_BACKEND itself,
+# which scenario.sh exports.
+self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+real=""
+IFS=: read -ra path_dirs <<<"${PATH:-/usr/bin}"
+for d in "${path_dirs[@]}"; do
+  [ "$d" = "$self_dir" ] && continue
+  if [ -x "$d/picom" ]; then real="$d/picom"; break; fi
+done
+real="${real:-/usr/bin/picom}"
+backend="${SPARK_TEST_PICOM_BACKEND:-xrender}"
+printf '%s picom %s  [shim: --backend %s]\n' "$(date +%T.%3N)" "$*" "$backend" \
+  >>"${SPARK_TEST_LOG:-${TMPDIR:-/tmp}}/picom.log" 2>/dev/null
+# A later --backend overrides both the config file and an earlier --backend.
+exec "$real" "$@" --backend "$backend"

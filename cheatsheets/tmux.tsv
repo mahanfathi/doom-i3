@@ -1,0 +1,72 @@
+# tmux 3.4 built-in keys for the "tmux" page of the Super+/ cheatsheet (bin/spark-keys),
+# taken from `tmux -f /dev/null list-keys` (copy mode: the copy-mode-vi table, which tmux
+# uses when $EDITOR contains "vi" or `mode-keys vi` is set).
+#
+# Used two ways:
+#   - no ~/.tmux.conf: the whole page comes from here, with the default prefix Ctrl+B;
+#   - with ~/.tmux.conf: your own bindings (parsed live, described by the comment above
+#     each one) come first, then the rows below whose keys your config does not bind or
+#     unbind, shown with your prefix and marked "(built-in)".
+#
+# Format: category<TAB>keys<TAB>description[<TAB>extra search words]
+# The keys column is special here: a key table, then one or more tmux key names
+# (as in tmux.conf: C-x is Ctrl, M-x is Alt, S-x is Shift). Tables:
+#   prefix = press the prefix first,  root = no prefix,  copy = inside copy mode.
+# A row with several keys is shown as one entry (h/j/k/l, 0…9, Ctrl+←/↓/↑/→).
+
+Sessions	prefix d	Detach (the session keeps running)	detach-client
+Sessions	prefix s	Pick a session from a tree	choose-tree switch
+Sessions	prefix $	Rename the session
+Sessions	prefix ( )	Previous / next session	switch-client
+Sessions	prefix L	Last session	switch-client
+
+Windows	prefix c	New window	new-window create
+Windows	prefix n p	Next / previous window
+Windows	prefix 0 1 2 3 4 5 6 7 8 9	Go to window 0…9	select-window
+Windows	prefix l	Last window
+Windows	prefix w	Pick a window from a tree	choose-tree
+Windows	prefix ,	Rename the window
+Windows	prefix &	Kill the window (asks first)	close kill-window
+Windows	prefix f	Find a window by its text	search
+Windows	prefix .	Move the window to another number	move-window
+
+Panes	prefix % "	Split side by side / stacked	split-window vertical horizontal
+Panes	prefix Left Down Up Right	Focus the pane in that direction (repeatable)	select-pane arrows
+Panes	prefix o ;	Next pane / the last pane you were in	select-pane last-pane
+Panes	prefix z	Zoom the pane to the whole window (toggle)	maximize fullscreen resize-pane
+Panes	prefix x	Kill the pane (asks first)	close kill-pane
+Panes	prefix q	Show pane numbers (press one to jump)	display-panes
+Panes	prefix { }	Swap with the previous / next pane	swap-pane
+Panes	prefix !	Break the pane out into a new window	break-pane
+Panes	prefix Space	Cycle through the layouts	next-layout
+Panes	prefix M-1 M-2 M-3 M-4 M-5	Even / main / tiled layouts	select-layout
+Panes	prefix C-Left C-Down C-Up C-Right	Resize the pane by one cell (repeatable)	resize-pane
+Panes	prefix M-Left M-Down M-Up M-Right	Resize the pane by five cells (repeatable)	resize-pane
+
+Copy mode	prefix [	Copy mode: scroll back with vi keys	scrollback copy-mode
+Copy mode	prefix PPage	Copy mode, one page up	scrollback
+Copy mode	prefix ]	Paste the last copied text	paste-buffer
+Copy mode	prefix =	Pick something copied earlier to paste	choose-buffer
+Copy mode	copy Space	Start a selection	begin-selection
+Copy mode	copy v	Toggle block (rectangle) selection	rectangle-toggle
+Copy mode	copy V	Select whole lines	select-line
+Copy mode	copy Enter	Copy the selection and leave	yank copy-pipe
+Copy mode	copy h j k l	Move the cursor
+Copy mode	copy w b e	Next word / previous word / end of word
+Copy mode	copy 0 ^ $	Line start / first character / line end
+Copy mode	copy g G	Top / bottom of the history
+Copy mode	copy C-u C-d	Half a page up / down	scroll
+Copy mode	copy /	Search down	find
+Copy mode	copy ?	Search up	find
+Copy mode	copy n N	Next / previous match
+Copy mode	copy f F t T	Jump to (or just before) a character on the line
+Copy mode	copy Escape	Clear the selection
+Copy mode	copy q	Leave copy mode	cancel
+
+Misc	prefix :	tmux command prompt	command-prompt
+Misc	prefix ?	List every key binding	help list-keys
+Misc	prefix /	Describe a key (press it next)	help
+Misc	prefix t	Big clock	clock-mode
+Misc	prefix ~	Show tmux messages	log
+Misc	prefix r	Redraw the screen	refresh-client
+Misc	prefix C-z	Suspend tmux	suspend-client

@@ -1,0 +1,53 @@
+# zsh vi mode: the "zsh" page of the Super+/ cheatsheet (bin/spark-keys).
+# zsh 5.9's own vi keymaps (`bindkey -v`; checked with `zsh -f`, `bindkey -M viins`
+# and `bindkey -M vicmd`) plus what ~/.zshrc adds: history search on Up/Down, the
+# oh-my-zsh sudo plugin and zsh-autosuggestions.
+#
+# Format: category<TAB>keys<TAB>description[<TAB>extra search words]
+# Lines starting with # are comments. Keys are shown exactly as written here.
+
+Modes	Esc / Ctrl+[	Normal mode (vi command mode)	escape vicmd vim
+Modes	i / a	Insert before / after the cursor	insert append
+Modes	I / A	Insert at the start / end of the line
+Modes	v / V	Select characters / whole lines (visual mode)	visual selection
+Modes	R	Replace mode (type over the text)	overwrite
+
+Move (normal mode)	h / l	Left / right
+Move (normal mode)	w / b / e	Next word / previous word / end of word
+Move (normal mode)	W / B / E	The same for space-separated WORDs
+Move (normal mode)	0 / ^ / $	Line start / first non-blank / line end	home end
+Move (normal mode)	f{c} / F{c}	Jump to the next / previous c on the line	find char
+Move (normal mode)	t{c} / T{c}	Jump to just before / after that c	till char
+Move (normal mode)	; / ,	Repeat the last f or t jump / reverse it
+Move (normal mode)	%	Jump to the matching bracket
+
+Edit (normal mode)	x / X	Delete the character under / before the cursor
+Edit (normal mode)	d{motion} / dd / D	Delete by motion / the whole line / to the end	cut kill
+Edit (normal mode)	c{motion} / cc / C	Change by motion / the whole line / to the end	substitute
+Edit (normal mode)	r{c}	Replace one character
+Edit (normal mode)	y{motion} / yy	Copy (yank) by motion / the whole line	yank
+Edit (normal mode)	p / P	Paste after / before the cursor	put
+Edit (normal mode)	u / Ctrl+R	Undo / redo
+Edit (normal mode)	.	Repeat the last change
+Edit (normal mode)	~	Swap the case of the character	case
+Edit (normal mode)	gu{motion} / gU{motion}	Lower / upper case by motion	case
+
+Insert mode	Ctrl+W	Delete the word before the cursor	kill
+Insert mode	Ctrl+U	Delete back to where you started typing	kill
+Insert mode	Backspace / Ctrl+H	Delete the character before the cursor
+Insert mode	Tab	Complete the word	completion
+Insert mode	Ctrl+D	List completions (on an empty line: exit)	completion
+Insert mode	Ctrl+L	Clear the screen	clear
+Insert mode	Ctrl+V	Type the next key literally	quoted insert
+Insert mode	Enter	Run the command	accept ctrl+j
+
+History	↑ / ↓	Earlier / later commands that start with what you typed	up-line-or-beginning-search arrows
+History	k / j	Previous / next command (normal mode)
+History	/ (normal mode)	Search older commands (vi mode has no Ctrl+R)	search ctrl+r
+History	? (normal mode)	Search newer commands	search
+History	n / N	Next / previous match
+History	gg	Start of the line; again: the oldest command
+History	G	Back to the line you were typing
+
+Plugins	Esc Esc	Put sudo in front of the command (again to remove it)	sudo oh-my-zsh root
+Plugins	→ / End	Accept the grey autosuggestion	zsh-autosuggestions suggestion complete

@@ -1,0 +1,116 @@
+/* launcher.rasi: the app launcher, command runner and window switcher (Super+d,
+ * Super+Shift+d, Super+w), on top of spark.rasi. config.rasi loads it with @theme, so a
+ * plain `rofi -show drun|run|window` looks like this.
+ *
+ *   ╭─ window ─────────────────────────────────────────────────────────╮
+ *   │ ╭─ panel ──────────╮  ╭─ inputbar ─────────────────────────────╮ │
+ *   │ │                  │  │ 󰍉  Search…                      12/96  │ │
+ *   │ │    wallpaper     │  ╰────────────────────────────────────────╯ │
+ *   │ │      crop        │   ▢  Alacritty                              │
+ *   │ │                  │   ▢  Firefox          ← the selected row    │
+ *   │ │      ▢ icon      │   ▢  …                                      │
+ *   │ │                  │                                             │
+ *   │ │ ( apps run win ) │                                             │
+ *   │ ╰──────────────────╯                                             │
+ *   ╰──────────────────────────────────────────────────────────────────╯
+ *
+ * The image panel stacks four boxes of the same size: panel (@panel-fallback, an
+ * accent glow), panel-glow (@panel-glow, an accent2 sweep), panel-image (panel.png)
+ * and panel-scrim (@panel-scrim: a faint accent wash at the top, shade at the bottom
+ * for the name). panel.png is a portrait crop of the wallpaper that
+ * `spark-wallpaper set|new|style` writes to ~/.cache/spark-desktop/ (rofi expands the
+ * ~). Without it rofi draws nothing for that layer and the gradients show instead.
+ * The crop is scaled to the panel's height, so any image at least 0.6 × as wide as tall
+ * (640x1000 is the target) covers the panel without tiling.
+ * On the panel: a large preview of the selected row's icon, and the mode tabs
+ * (Ctrl+h / Ctrl+l or Shift+← → switch).
+ */
+
+@import "spark.rasi"
+
+window {
+    width:       1024px;
+    orientation: horizontal;
+    spacing:     16px;
+    children:    [ panel, mainbox ];
+}
+
+/* ---- the image panel --------------------------------------------------------------- */
+
+panel {
+    expand:           false;
+    width:            336px;
+    border-radius:    13px;   /* the layers under the image round 1 px wider, so their
+                               * antialiased corners hide inside its corners */
+    background-color: @bg-dark;
+    background-image: @panel-fallback;
+    children:         [ panel-glow ];
+}
+
+panel-glow {
+    border-radius:    13px;
+    background-image: @panel-glow;
+    children:         [ panel-image ];
+}
+
+panel-image {
+    border-radius:    12px;
+    background-image: url("~/.cache/spark-desktop/panel.png", height);
+    children:         [ panel-scrim ];
+}
+
+panel-scrim {
+    orientation:      vertical;
+    padding:          16px;
+    spacing:          28px;
+    border-radius:    13px;
+    background-image: @panel-scrim;
+    children:         [ panel-space, icon-current-entry, mode-switcher ];
+}
+
+panel-space {
+    expand: true;
+}
+
+/* A large preview of the selected row's icon. (No name under it: the row already says
+ * it, and rofi pads window titles to the longest one, which a centred line would show.) */
+icon-current-entry {
+    expand:           false;
+    size:             112px;
+    horizontal-align: 0.5;
+}
+
+/* tabs: a glass capsule on the image */
+mode-switcher {
+    enabled:          true;
+    expand:           false;
+    border:           1px solid;
+    border-color:     @border-col;
+    background-color: @bg-trans;
+}
+
+button {
+    padding: 6px 10px;
+}
+
+/* ---- search and list ------------------------------------------------------------- */
+
+mainbox {
+    children: [ inputbar, listview ];
+}
+
+inputbar {
+    children: [ textbox-prompt-icon, entry, counter ];   /* the tabs name the mode */
+}
+
+textbox-prompt-icon {
+    width: 32px;   /* = the icon size below, so what you type lines up with the names */
+}
+
+listview {
+    lines: 9;
+}
+
+element-icon {
+    size: 32px;
+}

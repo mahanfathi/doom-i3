@@ -1,0 +1,74 @@
+# vim: the "vim" page of the Super+/ cheatsheet (bin/spark-keys).
+# First the Space-leader mappings of config/vim/vimrc (the ~/.vimrc that install.sh links),
+# then the vim 9.1 built-ins that go with this setup: windows and tabs, files and netrw,
+# search, registers, undo (kept across restarts), marks, spelling, folds, the terminal and
+# diffs. Checked against vim 9.1's :help.
+#
+# Format: category<TAB>keys<TAB>description[<TAB>extra search words]
+# Lines starting with # are comments. Keys are shown exactly as written here.
+
+Leader (Space)	Space w	Save the file, if it changed	write update :w
+Leader (Space)	Space y{motion} / Space y	Copy a motion, or the selection, to the desktop clipboard	yank "+y clipboard copyq
+Leader (Space)	Space p / Space P	Paste the desktop clipboard after / before the cursor	put "+p clipboard
+Leader (Space)	Space h	Hide the search highlight	nohlsearch noh
+Leader (Space)	Space e	Browse files (netrw) in this window	explore netrw files
+Leader (Space)	Space b	List the buffers, then type one to switch to it	ls buffer switch
+Leader (Space)	Space s	Replace the word under the cursor (exact case) in the whole file	substitute rename %s
+Leader (Space)	Space l	Show / hide tabs and trailing spaces	list whitespace listchars
+Leader (Space)	Space z	Spell checking on / off	spell
+
+Windows & tabs	Ctrl+W v / Ctrl+W s	Split side by side (opens right) / stacked (opens below)	vsplit split
+Windows & tabs	Ctrl+W h / j / k / l	Go to the window left / below / above / right
+Windows & tabs	Ctrl+W H / J / K / L	Move the window to the far left / bottom / top / right
+Windows & tabs	Ctrl+W w / Ctrl+W x	Next window / swap with the next one	cycle exchange
+Windows & tabs	Ctrl+W + / - / < / >	Taller / shorter / narrower / wider	resize
+Windows & tabs	Ctrl+W = / Ctrl+W _ / Ctrl+W |	Equal sizes / maximise the height / the width	resize
+Windows & tabs	Ctrl+W o / Ctrl+W q	Close every other window / close this one	only quit
+Windows & tabs	Ctrl+W T	Move the window to a tab of its own
+Windows & tabs	gt / gT / {n}gt	Next / previous / nth tab	tabnext tabprevious
+Windows & tabs	:tabnew file	Open a file in a new tab	tabedit
+
+Files & buffers	:e file	Edit a file (Tab completes, in a popup menu)	edit open
+Files & buffers	gf	Open the file named under the cursor	goto file
+Files & buffers	Ctrl+^	Back to the previous file (alternate)	alternate ctrl+6 switch
+Files & buffers	:ls / :b name / :bd	List / switch to / close buffers	buffers bdelete
+Files & buffers	:DiffOrig	Compare the buffer with the file on disk	diff unsaved changes
+Netrw (Space e)	Enter / -	Open the file or folder / go up a folder	explorer parent
+Netrw (Space e)	v / o / t	Open in a split on the right / below / a new tab	vsplit split tab
+Netrw (Space e)	% / d	New file / new folder	create mkdir
+Netrw (Space e)	R / D	Rename / delete	move remove
+Netrw (Space e)	gh / i	Hide or show dot-files / next listing style	dotfiles hidden tree
+Netrw (Space e)	x	Open with the desktop's default app	xdg-open
+
+Search & replace	* / #	Search the word under the cursor forward / backward	star
+Search & replace	n / N	Next / previous match (the current one in the accent)
+Search & replace	:%s/old/new/gc	Replace in the whole file, confirming each	substitute
+Search & replace	& / g&	Repeat the last :s on this line / on every line	substitute
+Search & replace	:g/pattern/d	Delete every line that matches	global
+
+Registers	"+y / "+p	Copy to / paste from the desktop clipboard (Super+C shows its history)	clipboard copyq
+Registers	"0p	Paste the last yank (not the last delete)	register zero
+Registers	"ayy / "ap	Copy into / paste from register a	named register
+Registers	:reg	Show every register	registers display
+
+Undo	u / Ctrl+R	Undo / redo
+Undo	g- / g+	Older / newer text state, across undo branches	undotree
+Undo	:earlier 10m / :later 10m	The file as it was 10 minutes ago / back again	time travel
+Undo	(automatic)	Undo history survives closing the file (~/.local/state/vim/undo)	undofile persistent
+
+Marks & jumps	m{a-z} / '{a-z}	Set a mark / jump to its line (like Super+M / Super+')	mark
+Marks & jumps	Ctrl+O / Ctrl+I	Back / forward through the jump list	jumplist tab
+Marks & jumps	`. / gi	Where you last changed / last typed	last change insert
+Marks & jumps	gv / %	Select the last selection again / jump to the matching bracket	reselect
+
+Spelling (Space z)	]s / [s	Next / previous misspelled word	spell
+Spelling (Space z)	z= / zg / zw	Suggestions / add the word / mark it wrong	spell suggest
+
+Folds	zf{motion}	Fold the lines of a motion	create fold
+Folds	za / zo / zc	Toggle / open / close the fold	fold
+Folds	zR / zM	Open / close every fold	fold
+
+Terminal & diff	:terminal	A shell in a split below	term shell
+Terminal & diff	Ctrl+W N / i	Scroll and copy in a terminal window / back to the shell	terminal normal mode
+Terminal & diff	]c / [c	Next / previous change in diff mode	vimdiff diff
+Terminal & diff	do / dp	Take the change from / put it into the other window	diffget diffput

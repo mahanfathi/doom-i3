@@ -1,0 +1,75 @@
+# spark-desktop: Alacritty 0.13 config (schema: `man 5 alacritty`).
+# Colours live in theme.toml, which `spark-theme render` writes from
+# templates/alacritty-theme.toml; alacritty reloads it live when the theme changes.
+# Default key bindings (alacritty-bindings(5)) stay as they are, including vi mode
+# on Ctrl+Shift+Space, search on Ctrl+Shift+F/B and font size on Ctrl+= / Ctrl+- / Ctrl+0.
+
+import = ["~/.config/alacritty/theme.toml"]
+live_config_reload = true
+
+[env]
+# alacritty's own terminfo is missing on most hosts we ssh into
+TERM = "xterm-256color"
+
+[window]
+# Room to breathe inside picom's 12 px rounded corners.
+padding = { x = 20, y = 16 }
+dynamic_padding = true          # spread the leftover pixels evenly (no fat bottom edge)
+# Frosted glass: the wallpaper's glow shows through, blurred by picom (glx) so text stays
+# crisp. Cell backgrounds that apps set (vim, btop, prompts) stay solid.
+opacity = 0.92
+dynamic_title = true            # shells and vim set the title i3 shows
+
+[scrolling]
+history = 50000
+
+[font]
+size = 12.0
+normal = { family = "JetBrainsMono Nerd Font", style = "Regular" }
+bold = { family = "JetBrainsMono Nerd Font", style = "Bold" }
+italic = { family = "JetBrainsMono Nerd Font", style = "Italic" }
+bold_italic = { family = "JetBrainsMono Nerd Font", style = "Bold Italic" }
+
+[cursor]
+# Block by default; zsh's vi mode switches the shape (beam in insert) itself.
+style = { shape = "Block", blinking = "Off" }
+# vi mode gets a blinking block so it never looks like the shell's cursor
+vi_mode_style = { shape = "Block", blinking = "On" }
+blink_interval = 600
+unfocused_hollow = true
+
+[mouse]
+hide_when_typing = true
+
+[hints]
+# vim home row first, like vimium; no ';' so every label is a plain letter
+alphabet = "jfkdlsahgurieowpq"
+
+# URLs: Ctrl+Shift+O labels every link on screen and opens the one you pick.
+# Plain clicks on a URL open it too (the regex is alacritty's default one).
+[[hints.enabled]]
+command = "xdg-open"
+hyperlinks = true
+post_processing = true
+persist = false
+mouse = { enabled = true }
+binding = { key = "O", mods = "Control|Shift" }
+regex = "(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file:|git://|ssh:|ftp://)[^\u0000-\u001F\u007F-\u009F<>\"\\s{-}\\^⟨⟩`]+"
+
+# Copy: Ctrl+Shift+Y labels file paths (~/x, ./x, ../x, a/b, /a/b), git SHAs (7-40
+# hex digits) and IPv4 addresses (optionally /CIDR), and copies the one you pick.
+# URLs come first in the alternation so a link is taken whole, not as a /path piece.
+# Hint regexes run on a lazy DFA, which rejects Unicode \b (an error only shows when
+# the hint fires), hence the ASCII word boundaries (?-u:\b).
+[[hints.enabled]]
+action = "Copy"
+post_processing = true
+persist = false
+binding = { key = "Y", mods = "Control|Shift" }
+regex = '''(?:https?|ftp|file|ssh|git)://[^\s"'<>`]+|(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:/[0-9]{1,2})?|(?:~|\.\.?|[^\s/"'`<>|:;,()\[\]{}]+)?(?:/[^\s/"'`<>|:;,()\[\]{}]+)+/?|(?-u:\b)[0-9a-f]{7,40}(?-u:\b)'''
+
+[keyboard]
+bindings = [
+  # new terminal in the same directory as this one's shell
+  { key = "Enter", mods = "Control|Shift", action = "SpawnNewInstance" },
+]

@@ -1,0 +1,14 @@
+# D-Bus activation of the notification daemon, for the Spark i3 session only.
+#
+# dunst ships /usr/share/dbus-1/services/org.knopwob.dunst.service for this name with no
+# desktop condition, so a notification sent while GNOME's own notification service is
+# down (early in a login, an X11 shell restart) would start dunst inside GNOME, and dunst
+# never gives the name back. install.sh links this file to
+# ~/.local/share/dbus-1/services/, which D-Bus reads first, so it replaces dunst's entry:
+# under i3 it starts dunst (spark-autostart normally has already), anywhere else it fails
+# at once and GNOME behaves exactly as before. A running bus reads a new file only after
+# a reload, so install.sh asks it to (ReloadConfig). ./uninstall.sh removes the link and
+# reloads the bus again.
+[D-BUS Service]
+Name=org.freedesktop.Notifications
+Exec=/bin/sh -c 'case ":${XDG_CURRENT_DESKTOP:-}:" in *:i3:*|*:I3:*) exec dunst ;; esac; exit 1'

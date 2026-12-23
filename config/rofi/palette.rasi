@@ -1,0 +1,30 @@
+/* palette.rasi: the command palette (bin/spark-palette, Super+; or Super+:), on top of
+ * spark.rasi. It drops from the top like an editor's command palette: wide, 11 rows,
+ * each row's keybinding hint in a column after a tab (rofi 1.7 tab-stops), and a footer
+ * (the -mesg spark-palette sends) that says what Enter does with text that matches no
+ * row. */
+
+@import "spark.rasi"
+
+window {
+    location: north;
+    anchor:   north;
+    y-offset: 16%;
+    width:    800px;
+}
+
+listview {
+    lines: 11;
+}
+
+textbox-prompt-icon {
+    content: "󱐋";   /* the bolt of the bar's launcher button */
+}
+
+entry {
+    placeholder: "Search commands, or type an i3 command…";
+}
+
+element-text {
+    tab-stops: [ 480px ];   /* hints start here; titles stay shorter than this */
+}

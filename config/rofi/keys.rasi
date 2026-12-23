@@ -1,0 +1,99 @@
+/* keys.rasi: the Super+/ cheatsheet (bin/spark-keys), on top of spark.rasi.
+ *
+ * spark-keys sends every row as monospace text padded into three columns (keys,
+ * description, category) that together fill 122 cells, coloured with Pango markup.
+ * The window is sized for those 122 cells of JetBrainsMono 12 plus the padding around
+ * them. Section headers come as rofi "active" rows, styled below. The pages are rofi
+ * modes, shown as a segmented row of tabs; config.rasi binds Ctrl+h / Ctrl+l to flip
+ * them. The key hints spark-keys sends (-mesg) sit in the footer.
+ */
+
+@import "spark.rasi"
+
+window {
+    /* 122 cells, plus the window's padding and border (2 × 18 px), the row's ring and
+     * padding (2 + 14 + 6 + 2 px), the scrollbar with its margin (4 + 6 px), the list
+     * spacing rofi keeps next to it (2 px) and 2 px to spare: 1294 px at 12 pt.
+     * Every size in that sum is set in this file, so spark.rasi can change freely. */
+    width:   calc( 122ch + 74px );
+    padding: 16px;
+    border:  2px solid;
+}
+
+mainbox {
+    spacing:  12px;
+    children: [ mode-switcher, inputbar, listview, message ];
+}
+
+/* ---- pages as tabs ------------------------------------------------------------------ */
+
+mode-switcher {
+    enabled: true;
+}
+
+button {
+    padding: 6px 16px;
+}
+
+/* ---- input: keyboard glyph, search, match counter (the tabs name the page) ---------- */
+
+inputbar {
+    children: [ textbox-prompt-icon, entry, counter ];
+}
+
+textbox-prompt-icon {
+    content: "󰌌";
+}
+
+entry {
+    placeholder: "Search keys, actions or apps…";
+}
+
+message {
+    padding: 8px 16px;
+}
+
+/* ---- rows ------------------------------------------------------------------------------ */
+
+listview {
+    lines:     18;
+    spacing:   2px;
+    padding:   0;
+    scrollbar: true;   /* the all page runs to some 390 rows: show where you are */
+}
+
+scrollbar {
+    handle-width: 4px;
+    margin:       0 0 0 6px;
+}
+
+element {
+    padding:       3px 6px 3px 14px;   /* the text starts under the prompt glyph */
+    border:        2px solid;    /* the ring; transparent until selected */
+    border-color:  transparent;
+    border-radius: 8px;
+    children:      [ element-text ];
+}
+
+element selected.normal {
+    background-color: @accent-soft;
+    border-color:     @accent;
+    text-color:       @fg;        /* the markup colours the keys and categories */
+}
+
+/* section headers ("── Focus ───"): rofi can rest on one (Enter does nothing there),
+ * so a selected header shows only a faint cursor, never the accent ring */
+element normal.active,
+element alternate.active {
+    background-color: transparent;
+    border-color:     transparent;
+}
+
+element selected.active {
+    background-color: @bg-alt;
+    border-color:     transparent;
+}
+
+element-text {
+    highlight: bold underline;     /* the characters your search matched */
+}
