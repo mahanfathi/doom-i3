@@ -5,16 +5,22 @@
 "
 " With 'termguicolors' (alacritty, tmux under alacritty) the theme's own colours are used;
 " otherwise every group falls back to the 16 ANSI colours, which alacritty also takes from
-" the theme. Normal has no background, so alacritty's translucency shows through, as it
-" does behind the shell. Roles follow the desktop: the accent marks what is active (the
-" mode pill, the cursor line's number, the current match, the current tab), fg is content,
-" and secondary text (comments, line numbers) stays at 4.5:1 or better, syntax at 4.6:1 on
-" the cursor line. The few shades a theme file lacks (comment grey, selection tint, diff
-" backgrounds) are mixed below from the theme's own colours, with those floors enforced.
+" the theme. Normal has no background in the desktop's own alacritty, so its translucency
+" shows through as it does behind the shell; where the terminal's background might not suit
+" the theme, Normal gets the theme's (s:bg below). Roles follow the desktop: the accent marks
+" what is active (the mode pill, the cursor line's number, the current match, the current
+" tab), fg is content, and secondary text (comments, line numbers) stays at 4.5:1 or better,
+" syntax at 4.6:1 on the cursor line. The few shades a theme file lacks (comment grey,
+" selection tint, diff backgrounds) are mixed below from the theme's own colours, with those
+" floors enforced.
 
-if &background !=# 'dark'
-  set background=dark
-endif
+" light or dark, as the theme is; on the 16 ANSI colours the terminal decides how it looks
+let s:mode = &termguicolors || has('gui_running') ? '{{mode}}' : 'dark'
+" Set it even when it fits already (light is vim's default): only then does vim count it as
+" chosen. Otherwise a dark terminal (over SSH) that reports its background would flip it, and
+" vim drops a scheme that disagrees.
+unlet! g:colors_name          " or vim would load this file again from inside itself
+let &background = s:mode
 highlight clear
 if exists('syntax_on')
   syntax reset
@@ -164,7 +170,13 @@ def s:H(group: string, gfg: string, gbg: string, attr = '', cfg: any = 'NONE', c
 enddef
 
 let s:c0 = 0          " cterm: ANSI black, the text on coloured fills
-let s:bg = has('gui_running') ? s:p.bg : ''
+" Behind the text: nothing in the desktop's own alacritty, which wears the same theme. Any
+" other terminal may be dark, so there the light theme brings its paper along (an editor's
+" terminal, or tmux, which can be attached from anywhere: over SSH, say). The dark theme
+" does the same only where the terminal says it is light (g:spark_terminal, from the vimrc).
+let g:spark_bgs = ['{{bg}}', '{{twin_bg}}']      " the backgrounds alacritty may show: this theme, light and dark
+let s:own = !empty($ALACRITTY_WINDOW_ID) && empty($TMUX . $STY . $TERM_PROGRAM)
+let s:bg = has('gui_running') || ('{{mode}}' ==# 'light' ? !s:own : get(g:, 'spark_terminal', '') ==# 'light') ? s:p.bg : ''
 
 " ── Editor UI ──────────────────────────────────────────────────────────────────
 call s:H('Normal', s:c.fg, s:bg)
@@ -354,4 +366,4 @@ call s:H('SparkTabSelCap', s:p.accent, '', '', s:i.accent)
 call s:H('SparkTabFill', '', '', '', 'NONE', 'NONE')
 call s:H('SparkYank', '', s:c.soft, '', 'NONE', 8)
 
-unlet! s:name s:n s:col s:g s:m s:fill s:text
+unlet! s:name s:n s:col s:g s:m s:fill s:text s:mode

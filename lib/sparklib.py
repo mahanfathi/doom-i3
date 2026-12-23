@@ -56,6 +56,8 @@ DEFAULTS: dict[str, str] = {
     "WS_ICONS": "on",
     "WALLPAPER_STYLE": "theme",
     "MOD": "super",
+    "APPEARANCE": "dark",
+    "DAYLIGHT": "sun",
 }
 
 _ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
@@ -185,13 +187,65 @@ def keys(text: str, which: str | None = None) -> str:
     return _KEY_RUN.sub(swap, text)
 
 
+# --- light and dark: APPEARANCE=dark | light | auto ---------------------------------------
+# themes/NAME-light.theme is the light version of themes/NAME.theme; THEME names the pair.
+# APPEARANCE (spark.conf) says which of the two to show, and with auto the time of day
+# decides (lib/daylight.py). spark-theme renders every config from one of them and notes
+# which in SHOWN. Menus, wallpaper and scripts all go by that note, not by the setting, so
+# they always match the bar and the windows. Bash: spark_appearance, spark_shown,
+# spark_theme_id, spark_theme_load.
+APPEARANCES = ("dark", "light", "auto")
+LIGHT = "-light"
+SHOWN = STATE / "appearance"          # "light midnight 72%": what was rendered last, and soft()
+
+
+def appearance(conf: dict[str, str] | None = None) -> str:
+    """APPEARANCE from spark.conf (or CONF), in any case; anything unknown means dark."""
+    value = ((load_conf() if conf is None else conf).get("APPEARANCE") or "").strip().lower()
+    return value if value in APPEARANCES else "dark"
+
+
+def shown() -> str:
+    """The version on screen, "light" or "dark": what spark-theme rendered last."""
+    try:
+        which = SHOWN.read_text().split()[0]
+    except (OSError, IndexError):
+        which = ""
+    return which if which in ("light", "dark") else "light" if appearance() == "light" else "dark"
+
+
+def soft() -> str:
+    """The Pango alpha of secondary text in menus: at least 4.5:1 on a selected row of the
+    theme on screen (72% unless a light theme needs more). Bash: spark_soft."""
+    try:
+        alpha = SHOWN.read_text().split()[2]
+    except (OSError, IndexError):
+        alpha = ""
+    return alpha if re.fullmatch(r"\d{2,3}%", alpha) else "72%"
+
+
 def theme_names() -> list[str]:
-    return sorted(p.stem for p in (SPARK / "themes").glob("*.theme"))
+    """The themes THEME can name. A light version (NAME-light next to NAME) is not one."""
+    stems = {p.stem for p in (SPARK / "themes").glob("*.theme")}
+    return sorted(s for s in stems if not (s.endswith(LIGHT) and s[:-len(LIGHT)] in stems))
 
 
-def load_theme(name: str | None = None) -> dict[str, str]:
-    """key -> value from themes/NAME.theme (defaults to THEME in spark.conf)."""
+def theme_id(name: str | None = None, which: str | None = None) -> str:
+    """The file in themes/ for theme NAME (default THEME) in version WHICH (default: the one
+    on screen): "NAME-light" for light when there is one, else "NAME"."""
     name = name or load_conf()["THEME"]
+    if (which or shown()) == "light" and (SPARK / "themes" / f"{name}{LIGHT}.theme").is_file():
+        return name + LIGHT
+    return name
+
+
+def load_theme(name: str | None = None, which: str | None = None) -> dict[str, str]:
+    """key -> value of theme NAME (default THEME) in version WHICH (default: on screen now)."""
+    return read_theme(theme_id(name, which))
+
+
+def read_theme(name: str) -> dict[str, str]:
+    """key -> value from exactly themes/NAME.theme; "theme" is NAME."""
     path = SPARK / "themes" / f"{name}.theme"
     data: dict[str, str] = {"theme": name}
     for line in path.read_text().splitlines():
@@ -207,12 +261,22 @@ def have(cmd: str) -> bool:
     return shutil.which(cmd) is not None
 
 
+def own_terminal() -> bool:
+    """Whether this runs directly in this desktop's alacritty, the one terminal sure to wear
+    the theme. An SSH login lacks alacritty's variable; tmux, screen and an editor's terminal
+    can inherit it, but may be showing in a terminal of any colour."""
+    env = os.environ.get
+    return bool(env("ALACRITTY_WINDOW_ID")) and not (env("TMUX") or env("STY") or env("TERM_PROGRAM"))
+
+
 def colour_mode() -> str:
-    """How to colour text for the terminal: "none" (NO_COLOR, TERM=dumb), "true" (24-bit,
-    only when COLORTERM says so: ssh does not pass it on) or "16" (the ANSI colours)."""
+    """How to colour text for the terminal: "none" (NO_COLOR, TERM=dumb), "true" (24-bit: the
+    theme's colours) or "16" (ANSI: the terminal's own). 24-bit only when COLORTERM says so
+    (ssh does not pass it on) and, by day, only in the desktop's own terminal: elsewhere the
+    light theme's dark colours could land on a dark background."""
     if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
         return "none"
-    if os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit"):
+    if os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit") and (shown() == "dark" or own_terminal()):
         return "true"
     return "16"
 

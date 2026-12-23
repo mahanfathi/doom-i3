@@ -9,24 +9,37 @@ usage:
   spark-theme apply NAME           set THEME in spark.conf, render, then reload i3, polybar,
                                    dunst, xrdb, xsettingsd, picom, cava, the wallpaper and a
                                    running tmux (running vims follow by themselves)
+  spark-theme light | dark         show the light or the dark version of the theme
+  spark-theme auto                 light by day and dark by night (DAYLIGHT in spark.conf
+                                   says when: sunrise to sunset, or fixed hours)
+  spark-theme toggle               switch to the other version (Super+X then D); under auto
+                                   it holds until the next sunrise or sunset
+  spark-theme status               print which version shows, and why
+  spark-theme sync [--files]       make the desktop match spark.conf and the time of day; run
+                                   at login, after an i3 reload and by spark-daylight
+                                   (--files: only the generated files). Exit 10: it changed
   spark-theme check [--verbose]    validate every theme (colours, contrast, GTK and icon
                                    themes) and render it into a temp dir
   spark-theme from-image IMAGE [--name NAME] [--apply] [--force]
-                                   build a dark theme from a picture's colours into
-                                   themes/NAME.theme (needs numpy and PIL)
+                                   build a theme from a picture's colours into
+                                   themes/NAME.theme and NAME-light.theme (needs numpy, PIL)
   spark-theme swatch [--force] [NAME...]
                                    render the picker's preview cards; prints their paths
 
 Theme files (themes/NAME.theme) hold key=value lines: colours as #rrggbb, the strings
 name, wallpaper_style, gtk_theme and icon_theme, and optionally wallpaper (an absolute
-path; themes made from a picture have it). Templates in templates/ use placeholders:
+path; themes made from a picture have it). themes/NAME-light.theme is the light version of
+NAME; a theme without one gets one worked out from its dark colours the first time it is
+needed. Templates in templates/ use placeholders:
   {{bg}}            -> #1a1b26
   {{bg.hex}}        -> 1a1b26
   {{bg.rgb}}        -> 26,27,38
   {{bg.argb:e6}}    -> #e61a1b26   (polybar)
   {{bg.rgba:e6}}    -> #1a1b26e6   (rofi, dunst)
   {{gtk_theme}}     -> Yaru-purple-dark   (string keys render as they are)
-  {{theme}} / {{name}} -> theme id / display name
+  {{theme}} / {{name}} -> theme id (midnight, midnight-light) / display name
+  {{mode}}          -> light or dark, from the theme's bg; more values that differ between
+                       the two are listed at derived()
 An unknown key is an error; a missing template is skipped with a warning.
 """
 
@@ -48,6 +61,7 @@ from pathlib import Path
 
 SPARK = os.environ.get("SPARK_HOME") or os.path.expanduser("~/spark-desktop")
 sys.path.insert(0, os.path.join(SPARK, "lib"))
+import daylight  # noqa: E402
 import sparklib  # noqa: E402
 
 # template (in templates/) -> generated file (relative to the repo root)
@@ -76,10 +90,25 @@ STRING_KEYS = ["name", "wallpaper_style", "gtk_theme", "icon_theme"]
 # The art direction's floor (DESIGN.md 17.1): body text 7:1, secondary text 4.5:1.
 CONTRAST_RULES = [("fg", "bg", 7.0), ("fg_dim", "bg", 4.5), ("accent", "bg", 3.0),
                   ("on_accent", "accent", 4.5)]
+# Colour on a light surface fades faster than on a dark one, so a light theme answers for
+# every pair the templates draw: coloured text on raised surfaces and on a menu's selected
+# row (`row`, see selected_row), bg_dark text on coloured fills (the pills of tmux and vim),
+# and the terminal colours.
+LIGHT_RULES = ([(k, on, 4.5) for on in ("bg_alt", "row")
+                for k in ("fg", "accent", "accent2", "urgent", "warn", "ok", "info")]
+               + [("fg_dim", "bg_alt", 4.5)]
+               + [("bg_dark", k, 4.5) for k in ("accent2", "urgent", "warn", "ok", "info")]
+               + [("muted", "bg", 3.0), ("color8", "bg", 3.0), ("selection_fg", "selection_bg", 4.5),
+                  ("cursor_text", "cursor", 4.5)]
+               + [(f"color{i}", "bg", 4.5) for i in (*range(1, 8), *range(9, 16))])
+
+PAPER_MAX = 0.8          # luminance of a light theme's bg (white is 1.0): whole screens of it glare
 
 TOKEN = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)(?:\.(hex|rgb|argb|rgba)(?::([0-9A-Fa-f]{2}))?)?\s*\}\}")
 HEX = re.compile(r"#[0-9A-Fa-f]{6}")
 FROM_IMAGE_MARK = "# Made by `spark-theme from-image`"
+MADE_LIGHT_MARK = "# Worked out by spark-theme"
+DUNST_STALE = sparklib.RUN / "dunst-stale"    # dunst still shows the previous theme's colours
 NO_FALLBACK = "SPARK_THEME_NO_FALLBACK"   # set when re-run under another python (no loops)
 SELF = os.path.abspath(__file__)
 
@@ -167,6 +196,16 @@ def mix(x: str, y: str, t: float) -> str:
     return lch_hex(L, math.hypot(A, B), math.degrees(math.atan2(B, A)))
 
 
+def over(top: str, under: str, alpha: float) -> str:
+    """What TOP at ALPHA comes out as on UNDER (blended in sRGB, as toolkits and picom do)."""
+    return rgb_hex([x * alpha + y * (1 - alpha) for x, y in zip(hex_rgb(top), hex_rgb(under))])
+
+
+def selected_row(theme: dict[str, str]) -> str:
+    """The selected row of a menu: accent-soft (templates/rofi-colors.rasi) on bg."""
+    return over(theme["accent"], theme["bg"], 0x29 / 255)
+
+
 def luminance(value: str) -> float:
     r, g, b = (_lin(c) for c in hex_rgb(value))
     return 0.2126 * r + 0.7152 * g + 0.0722 * b
@@ -203,8 +242,8 @@ def hue_diff(a: float, b: float) -> float:
 
 # --------------------------------------------------------------------- GTK / icon themes
 
-# Accent of every Yaru variant (theme_selected_bg_color in its gtk.css). The GTK theme
-# is the -dark variant; the icon theme is the plain one, as GNOME sets them.
+# Accent of every Yaru variant (theme_selected_bg_color in its gtk.css). The GTK theme of a
+# dark theme is the -dark variant; the icon theme is the plain one, as GNOME sets them.
 YARU = {
     "Yaru": "#e95420", "Yaru-bark": "#787859", "Yaru-blue": "#0073e5",
     "Yaru-magenta": "#b34cb3", "Yaru-nvidia": "#76b900", "Yaru-olive": "#4b8501",
@@ -213,8 +252,8 @@ YARU = {
 }
 
 
-def _yaru_gtk(variant: str) -> str:
-    return "Yaru-dark" if variant == "Yaru" else f"{variant}-dark"
+def _yaru_gtk(variant: str, light: bool = False) -> str:
+    return variant if light else "Yaru-dark" if variant == "Yaru" else f"{variant}-dark"
 
 
 def theme_dirs(kind: str) -> list[Path]:
@@ -229,22 +268,22 @@ def installed(kind: str, name: str) -> bool:
     return bool(name) and "/" not in name and any((d / name).is_dir() for d in theme_dirs(kind))
 
 
-def yaru_for(accent: str) -> tuple[str, str]:
+def yaru_for(accent: str, light: bool = False) -> tuple[str, str]:
     """(gtk_theme, icon_theme): the installed Yaru variant whose accent is nearest.
 
     Distance is the hue difference plus a chroma term (so a vivid accent does not land on
     the greyish bark/sage, and a greyish one does); hue counts less as chroma fades."""
     if not HEX.fullmatch(accent or ""):
-        return "Yaru-nvidia-dark", "Yaru-nvidia"
+        return _yaru_gtk("Yaru-nvidia", light), "Yaru-nvidia"
     _, c1, h1 = oklch(accent)
-    variants = [v for v in YARU if installed("themes", _yaru_gtk(v))] or list(YARU)
+    variants = [v for v in YARU if installed("themes", _yaru_gtk(v, light))] or list(YARU)
 
     def distance(v: str) -> float:
         _, c2, h2 = oklch(YARU[v])
         return hue_diff(h1, h2) * min(1.0, c1 / 0.04) + 200 * abs(c1 - c2)
 
     best = min(variants, key=distance)
-    return _yaru_gtk(best), best
+    return _yaru_gtk(best, light), best
 
 
 # --------------------------------------------------------------------- loading and rendering
@@ -254,15 +293,103 @@ def theme_file(name: str) -> Path:
 
 
 def load(name: str) -> dict[str, str]:
-    """The theme's keys, plus gtk_theme/icon_theme derived from the accent when the file
-    predates them (so older custom themes keep rendering)."""
-    theme = sparklib.load_theme(name)
+    """The keys of themes/NAME.theme (NAME-light: the light version), plus gtk_theme and
+    icon_theme derived from the accent when the file predates them (so older custom themes
+    keep rendering) and the values of derived()."""
+    theme = sparklib.read_theme(name)
     theme.setdefault("name", name)
+    light = is_light(theme)
     if not theme.get("gtk_theme") or not theme.get("icon_theme"):
-        gtk, icons = yaru_for(theme.get("accent", ""))
+        gtk, icons = yaru_for(theme.get("accent", ""), light)
         theme["gtk_theme"] = theme.get("gtk_theme") or gtk
         theme["icon_theme"] = theme.get("icon_theme") or icons
+    theme.update(derived(theme, light))
     return theme
+
+
+def is_light(theme: dict[str, str]) -> bool:
+    """Whether the theme's own bg is light: what vim, GTK and the shadows need to know."""
+    return bool(HEX.fullmatch(theme.get("bg", ""))) and luminance(theme["bg"]) > 0.18
+
+
+def derived(theme: dict[str, str], light: bool) -> dict[str, str]:
+    """What the templates need beyond the palette, where light and dark differ:
+      mode              light or dark
+      papirus           the Papirus icon set whose line icons suit the background
+      shadow_opacity    picom's window shadows: black weighs far more on a light desktop
+      soft, fg_soft     the menus' secondary text: fg at 72 %, or as much more as 4.5:1 on a
+                        selected row takes; as a Pango alpha and as a rofi colour
+      twin_bg           the bg of the other version (or of this one when there is none)
+      paint_bg          the bg by day, else empty: behind btop, which may run in any terminal
+      island            the bar's islands: bg_alt, or by day bg, lighter than the wallpaper
+      indexed_colors    alacritty's colours 16-255 (light only, see xterm_palette)"""
+    soft = 72
+    out = {"mode": "light" if light else "dark",
+           "papirus": "Papirus-Light" if light else "Papirus-Dark",
+           "shadow_opacity": "0.32" if light else "0.55", "indexed_colors": "[]",
+           "island": theme.get("bg" if light else "bg_alt", ""),
+           "paint_bg": theme.get("bg", "") if light else ""}
+    family, which = split_id(theme["theme"])
+    try:
+        out["twin_bg"] = sparklib.read_theme(sparklib.theme_id(family, "dark" if which == "light" else "light"))["bg"]
+    except (KeyError, OSError):
+        out["twin_bg"] = theme.get("bg", "")
+    if light and all(HEX.fullmatch(theme.get(k, "")) for k in COLOR_KEYS):
+        row = selected_row(theme)
+        while soft < 100 and contrast(over(theme["fg"], row, soft / 100), row) < 4.5:
+            soft += 1
+        cells = [f'{{ index = {i}, color = "{c}" }}' for i, c in enumerate(xterm_palette(theme, out["twin_bg"]), 16)]
+        rows = [", ".join(cells[i:i + 4]) for i in range(0, len(cells), 4)]
+        out["indexed_colors"] = "[\n  " + ",\n  ".join(rows) + ",\n]"
+    out["soft"], out["fg_soft"] = f"{soft}%", f"{theme.get('fg', '')}{round(soft * 2.55):02x}"
+    return out
+
+
+def xterm_palette(theme: dict[str, str], night: str) -> list[str]:
+    """Colours 16-255 for a light terminal. Prompts and many command-line tools pick from the
+    fixed xterm palette with a dark background in mind: pale text, near-black fills. Here each
+    colour keeps its distance from the background instead: it has the contrast with the paper
+    that it had with NIGHT, the dark version's bg. So a near-black fill turns pale and pale
+    text turns to dark ink, and they read exactly as well on each other as before. The hues
+    are the theme's: the cube is stretched between its own colours, the greys run from bg to
+    fg."""
+    corner = [_oklab_of(theme[k]) for k in ("bg", "color1", "color2", "color3",
+                                            "color4", "color5", "color6", "fg")]
+    bg, dark = theme["bg"], luminance(night)
+    if dark > 0.18:                                    # no dark version to compare with
+        dark = luminance("#1a1a1a")
+    top, most = oklch(bg)[0], contrast(mix(theme["fg"], "#000000", 0.6), bg)
+
+    def lerp(a, b, t):
+        return tuple(x + (y - x) * t for x, y in zip(a, b))
+
+    def ink(lab: tuple[float, float, float], xterm: str) -> str:
+        want = min((luminance(xterm) + 0.05) / (dark + 0.05), most)
+        if want <= 1.002:                              # darker than the night itself: paper
+            return bg
+        _, a, b = lab
+        C, H = math.hypot(a, b), math.degrees(math.atan2(b, a)) % 360
+        lo, hi = 0.0, top
+        for _ in range(12):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if contrast(lch_hex(mid, C, H), bg) >= want else (lo, mid)
+        return lch_hex(lo, C, H)
+
+    step = (0, 95, 135, 175, 215, 255)
+    out = []
+    for r in range(6):
+        bg_red, green_yellow, blue_magenta, cyan_fg = (lerp(corner[i], corner[i + 1], r / 5) for i in (0, 2, 4, 6))
+        for g in range(6):
+            low, high = lerp(bg_red, green_yellow, g / 5), lerp(blue_magenta, cyan_fg, g / 5)
+            for b in range(6):
+                out.append(ink(lerp(low, high, b / 5), f"#{step[r]:02x}{step[g]:02x}{step[b]:02x}"))
+    for i in range(24):
+        out.append(ink(lerp(corner[0], corner[7], (i + 1) / 25), "#" + f"{8 + 10 * i:02x}" * 3))
+    return out
+
+
+def _oklab_of(value: str) -> tuple[float, float, float]:
+    return rgb_oklab(hex_rgb(value))
 
 
 def render_text(text: str, theme: dict[str, str], where: str) -> str:
@@ -291,13 +418,14 @@ def missing_templates() -> list[str]:
 
 
 def render(name: str, root: Path | None = None, warn: bool = True) -> list[str]:
-    """Render every registered template for theme NAME into root (default: the repo).
+    """Render every registered template for the theme file NAME (midnight, midnight-light)
+    into root. Default: the repo, and sparklib.SHOWN then notes what is on show.
     Everything is rendered before anything is written, so a bad template leaves the old
     set of files intact instead of a mix of two themes. A theme with a missing or
     malformed colour is refused first (ValueError): most colours are only ever used as
     {{key}}, so a typo such as #f7768 would reach colors.rasi, and rofi would refuse its
     theme in every menu."""
-    root = root or Path(SPARK)
+    real, root = root is None, root or Path(SPARK)
     errors, _ = validate(name)
     if errors:
         raise ValueError("; ".join(errors))
@@ -312,7 +440,16 @@ def render(name: str, root: Path | None = None, warn: bool = True) -> list[str]:
         outputs.append((target, render_text(src.read_text(), theme, f"templates/{tpl}")))
     for target, text in outputs:
         sparklib.atomic_write(root / target, text)
+    if real:
+        family, which = split_id(name)
+        sparklib.atomic_write(sparklib.SHOWN, f"{which} {family} {theme['soft']}\n")
     return [target for target, _ in outputs]
+
+
+def split_id(name: str) -> tuple[str, str]:
+    """A theme file's id as (theme, version): midnight-light -> ("midnight", "light")."""
+    base = name.removesuffix(sparklib.LIGHT)
+    return (base, "light") if base != name and theme_file(base).is_file() else (name, "dark")
 
 
 # --------------------------------------------------------------------- apply
@@ -388,15 +525,24 @@ def _bus_has_owner(name: str) -> bool:
     return "boolean true" in res.stdout
 
 
-def restart_dunst() -> None:
+def restart_dunst(gentle: bool = False) -> None:
     """New colours for dunst. dunst 1.9.2 has no `dunstctl reload` and SIGHUP ends it, so it
     restarts, with do-not-disturb as it was. A restart drops the notification history; and
     while do-not-disturb holds back notifications, dunst keeps its old colours instead of
-    losing them (the next theme switch or login restyles it)."""
+    losing them. gentle (a switch by the clock): the same while a card is on screen. The next
+    sync, theme switch or login restyles it then (DUNST_STALE)."""
     paused = _dunstctl("is-paused") == "true"
+    why = ""
     if paused and _dunstctl("count", "waiting") not in ("", "0"):
-        sparklib.log("theme: dunst keeps its colours for now (do-not-disturb holds notifications)")
+        why = "do-not-disturb holds notifications"
+    elif gentle and _dunstctl("count", "displayed") not in ("", "0"):
+        why = "a notification is on screen"
+    if why:
+        if not DUNST_STALE.exists():
+            sparklib.log(f"theme: dunst keeps its colours for now ({why})")
+            DUNST_STALE.touch()
         return
+    DUNST_STALE.unlink(missing_ok=True)
     sparklib.pkill("dunst")
     end = time.monotonic() + 1.5
     while sparklib.running("dunst") and time.monotonic() < end:
@@ -440,7 +586,22 @@ def reload_tmux() -> None:
         _quiet(["tmux", "-N", "source-file", "-q", str(theme)])
 
 
-def reload_desktop() -> bool:
+def reload_zathura() -> None:
+    """Running zathuras re-read their config, theme included. Each one owns a bus name; its
+    sandbox hides it from sparklib.running() (/proc says it is root's)."""
+    if not sparklib.have("zathura") or not sparklib.have("dbus-send"):
+        return
+    bus = ["dbus-send", "--session", "--print-reply=literal"]
+    try:
+        names = subprocess.run([*bus, "--dest=org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                "org.freedesktop.DBus.ListNames"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    for name in re.findall(r"org\.pwmt\.zathura\.PID-\d+", names.stdout):
+        _quiet([*bus, f"--dest={name}", "/org/pwmt/zathura", "org.pwmt.zathura.SourceConfig"])
+
+
+def reload_desktop(gentle: bool = False) -> bool:
     """Make running apps pick up the freshly rendered files. Only on a display that i3
     runs: from a GNOME terminal (or over SSH) the files are rendered for the next Spark i3
     login and nothing else is touched (no bar or picom over GNOME). False then."""
@@ -462,8 +623,9 @@ def reload_desktop() -> bool:
         if os.access(wall, os.X_OK):
             _detach([str(wall), "set"])
     if sparklib.have("dunst") and _running("dunst"):
-        restart_dunst()
+        restart_dunst(gentle)
     sparklib.pkill("cava", 12)            # SIGUSR2: a running visualizer re-reads its colours
+    reload_zathura()
     compositor = spark / "bin/spark-compositor"
     if _running("picom") and os.access(compositor, os.X_OK):
         _quiet([str(compositor), "reload"])   # picom.conf carries theme colours (glow, ...)
@@ -471,43 +633,301 @@ def reload_desktop() -> bool:
 
 
 def apply(name: str) -> int:
-    if name not in sparklib.theme_names():
+    """`apply NAME`: THEME=NAME, in the version APPEARANCE asks for (NAME-light: light)."""
+    family, which = split_id(name)
+    if family not in sparklib.theme_names():
         return die(f"no such theme '{name}' (have: {', '.join(sparklib.theme_names())})")
+    settings = {"THEME": family}
+    if which == "light" and daylight.wanted() != "light":
+        settings["APPEARANCE"] = "light"
+    theme = show(settings)
+    if not theme:
+        return 1
+    return finish(theme, f"Theme: {theme['name']}", "Colours updated across the desktop.",
+                  f"{family} is set", f"theme applied: {theme['theme']}")
+
+
+def show(settings: dict[str, str]) -> dict[str, str] | None:
+    """Render the theme spark.conf names with SETTINGS on top, in the version it then asks
+    for, and save SETTINGS. The theme; or None after saying what is wrong with it (nothing
+    is saved or changed then)."""
+    conf = {**sparklib.load_conf(), **settings}
+    name = conf["THEME"]
     try:
         with _lock():
+            name = wanted_id(conf)
             render(name)
-            sparklib.conf_set("THEME", name)
+            for key, value in settings.items():
+                sparklib.conf_set(key, value)
+            theme = load(name)
             # A theme made from a picture is shown with its picture, even when a style was
             # pinned before (WALLPAPER_STYLE=<style> from the wallpaper picker or `style`).
-            if load(name).get("wallpaper") and sparklib.load_conf().get("WALLPAPER_STYLE", "theme") != "theme":
+            if "THEME" in settings and theme.get("wallpaper") and conf.get("WALLPAPER_STYLE", "theme") != "theme":
                 sparklib.conf_set("WALLPAPER_STYLE", "theme")
     except (KeyError, ValueError, OSError) as exc:
         print(f"spark-theme: {name}: {exc}", file=sys.stderr)
         if not sys.stderr.isatty():
             sparklib.notify("Theme not applied", f"{name}: {exc}", urgency="critical", icon="dialog-error")
         sparklib.log(f"theme {name} not applied: {exc}")
-        return 1
-    theme = load(name)
+        return None
+    return theme
+
+
+def finish(theme: dict[str, str], title: str, body: str, off_i3: str, log: str) -> int:
+    """After show(): everything that runs picks up THEME, then one card says so. OFF_I3 is what
+    to print instead when i3 does not run this display."""
     sparklib.render_notify_icons(theme)   # the cards below already show the new colours
     reload_tmux()                         # a running tmux, on any display (vims follow alone)
     if not reload_desktop():
-        print(f"spark-theme: {name} is set; i3 does not run this display, so it shows at the "
+        print(f"spark-theme: {off_i3}; i3 does not run this display, so it shows at the "
               f"next Spark i3 login (or {sparklib.keys('Super+Shift+R')} there)")
-        sparklib.log(f"theme set: {name} (not on an i3 display: nothing reloaded)")
+        sparklib.log(f"{log} (not on an i3 display: nothing reloaded)")
         return 0
-    sparklib.notify(f"Theme: {theme.get('name', name)}", "Colours updated across the desktop.",
-                    icon="preferences-desktop-theme")
-    sparklib.log(f"theme applied: {name}")
+    tell_apps(theme)
+    start_daylight()
+    sparklib.notify(title, body, icon="preferences-desktop-theme")
+    sparklib.log(log)
     return 0
+
+
+# --------------------------------------------------------------------- light and dark
+
+def wanted_id(conf: dict[str, str]) -> str:
+    """The theme file for CONF's THEME in the version its APPEARANCE asks for right now."""
+    family, which = split_id(conf["THEME"])
+    if family not in sparklib.theme_names():
+        raise KeyError(f"no such theme (have: {', '.join(sparklib.theme_names())})")
+    if which != "light":                    # THEME=midnight-light, written by hand: always light
+        which = daylight.wanted(conf)
+    if which == "light":
+        ensure_light(family)
+    return sparklib.theme_id(family, which)
+
+
+def ensure_light(family: str) -> None:
+    """A theme that has no light version yet (your own, or one made from a picture before there
+    were any) gets one worked out from its dark colours, as themes/FAMILY-light.theme. It is
+    redone when the dark file changes, until you edit it and delete its first line."""
+    dest, source = theme_file(family + sparklib.LIGHT), theme_file(family)
+    if dest.is_file():
+        try:
+            ours = dest.read_text().startswith(MADE_LIGHT_MARK)
+        except OSError:
+            return
+        if not ours or _mtime(dest) >= _mtime(source):
+            return
+    dark = load(family)
+    if dark["mode"] == "light" or any(not HEX.fullmatch(dark.get(k, "")) for k in COLOR_KEYS):
+        return                              # already a light theme; or broken: render() says how
+    sparklib.atomic_write(dest, light_text(family, dark, light_palette(dark)))
+    sparklib.log(f"theme {family}: worked out its light version, themes/{dest.name}")
+
+
+def light_palette(dark: dict[str, str]) -> dict[str, str]:
+    """The light version of a complete dark palette: off-white neutrals with the dark ones' tint,
+    and its colours at their own hues, darkened just enough to read on them. Holds every rule
+    of CONTRAST_RULES and LIGHT_RULES."""
+    _, n_c, n_h = oklch(dark["bg"])
+    if n_c < 0.003:                           # a neutral grey has no hue of its own
+        n_h = oklch(dark["fg"])[2]
+    n_c = min(0.6 + n_c * 20, 1.2)            # 0.6 (grey) to 1.2 (tinted) times the ladder below
+    pal = {key: lch_hex(L, C * n_c, n_h) for key, L, C in (
+        ("bg", 0.913, 0.007), ("bg_dark", 0.886, 0.010), ("bg_alt", 0.861, 0.013),
+        ("bg_hl", 0.815, 0.017), ("border", 0.725, 0.024))}      # (off-white: a whiter bg glares)
+    pal["fg"] = readable(0.310, 0.035 * n_c, n_h, pal["bg_alt"], 7.0)
+    pal["fg_dim"] = readable(0.440, 0.040 * n_c, n_h, pal["bg_alt"], 4.6)
+    pal["muted"] = readable(0.590, 0.036 * n_c, n_h, pal["bg"], 3.2)
+
+    def ink(key: str, on: str, ratio: float, vivid: float = 1.45) -> str:
+        """The dark theme's colour KEY as ink: RATIO:1 on the surface ON. Pastels need more
+        chroma on paper to say as much; a darkened yellow turns olive, so it leans to amber."""
+        _, C, H = oklch(dark[key])
+        if 75 <= H <= 112:
+            H = max(H - 14, 66)
+        return readable(0.62, min(C * vivid, 0.21) if C >= 0.03 else C, H, pal[on], ratio)
+
+    for key in ("accent", "accent2", "urgent", "warn", "ok", "info"):
+        pal[key] = ink(key, "bg_alt", 4.6)
+        while contrast(pal[key], selected_row(pal)) < 4.6:     # (the row is made of the accent)
+            pal[key] = readable(*oklch(pal[key]), selected_row(pal), 4.62)
+    pal["on_accent"] = pal["bg"]
+    for i in range(1, 7):
+        pal[f"color{i}"] = ink(f"color{i}", "bg", 5.6)                    # calm
+        pal[f"color{i + 8}"] = ink(f"color{i + 8}", "bg", 4.6, 1.6)       # more vivid
+    pal["color0"], pal["color7"], pal["color15"] = pal["bg_alt"], pal["fg_dim"], pal["fg"]
+    pal["color8"] = readable(*oklch(pal["muted"]), pal["bg"], 3.6)
+    pal["cursor"], pal["cursor_text"] = pal["accent"], pal["on_accent"]
+    pal["selection_bg"], pal["selection_fg"] = mix(pal["bg"], pal["accent"], 0.20), pal["fg"]
+    return pal
+
+
+def light_text(family: str, dark: dict[str, str], pal: dict[str, str]) -> str:
+    """themes/FAMILY-light.theme for light_palette()'s result."""
+    gtk = dark["gtk_theme"].removesuffix("-dark")
+    if gtk == dark["gtk_theme"] or gtk == "Yaru" or not installed("themes", gtk):
+        gtk = yaru_for(pal["accent"], light=True)[0]
+    lines = [f"{MADE_LIGHT_MARK} from themes/{family}.theme, and again whenever that file changes.",
+             "# To keep hand edits, delete this header first. Format: key=value, one per line;",
+             "# colours are #rrggbb.",
+             f"name={dark['name']} Light", f"wallpaper_style={dark.get('wallpaper_style') or 'aurora'}"]
+    if dark.get("wallpaper"):
+        lines.append(f"wallpaper={dark['wallpaper']}")
+    lines += [f"gtk_theme={gtk}", f"icon_theme={dark['icon_theme']}", ""]
+    return "\n".join(lines + palette_lines(pal))
+
+
+def switch(to: str) -> int:
+    """`light`, `dark`, `auto` and `toggle`."""
+    conf = sparklib.load_conf()
+    setting = sparklib.appearance(conf)
+    settings: dict[str, str] = {}
+    if to == "toggle":
+        to = "dark" if sparklib.shown() == "light" else "light"
+        if setting == "auto":
+            daylight.hold(to)               # auto stays on: the next sunrise or sunset decides again
+        else:
+            settings["APPEARANCE"] = to
+    else:
+        daylight.hold(None)
+        settings["APPEARANCE"] = to
+    theme = show(settings)
+    if not theme:
+        return 1
+    setting = settings.get("APPEARANCE", setting)
+    if setting != "auto":
+        title = f"{setting.capitalize()} mode"
+        body = f"{theme['name']}, until you change it: {sparklib.keys('Super+X')} then D."
+    else:
+        held, light = daylight.held(), theme["mode"] == "light"
+        word = "Light" if light else "Dark"
+        change, what = daylight.next_change(), daylight.event(light=daylight.is_light())
+        when = f"{daylight.clock(change)}{f' ({what})' if what else ''}" if change else "further notice"
+        if held:
+            title = f"{word} mode until {when}"
+            body = "The schedule takes over again then (APPEARANCE=auto)."
+        else:
+            title = f"Auto: {word.lower()} until {when}"
+            body = f"{theme['name']}. Light by day, dark by night. {sparklib.keys('Super+X')} then D switches early."
+    print(f"{title}. {body}" if os.environ.get("DISPLAY") else f"{title}.")
+    return finish(theme, title, body, f"APPEARANCE={setting} is saved", f"appearance: {title.lower()} ({theme['theme']})")
+
+
+def status() -> int:
+    print(daylight.describe())
+    return 0
+
+
+def sync(files_only: bool = False) -> int:
+    """Bring the desktop in line with spark.conf and the time of day: at login (files_only,
+    before i3 starts), after an i3 reload (THEME, APPEARANCE or DAYLIGHT edited by hand) and
+    when spark-daylight says a switch is due. Silent: nobody pressed a key for it. Exit status
+    10 when the generated files changed, else 0."""
+    conf = sparklib.load_conf()
+    if split_id(conf["THEME"])[0] not in sparklib.theme_names():
+        sparklib.log(f"THEME='{conf['THEME']}' is not a theme; showing midnight")
+        conf["THEME"] = "midnight"
+    if conf["APPEARANCE"].strip().lower() not in sparklib.APPEARANCES:
+        sparklib.log(f"APPEARANCE='{conf['APPEARANCE']}' is not dark, light or auto; using dark")
+    changed = False
+    try:
+        with _lock():
+            name = wanted_id(conf)
+            family, which = split_id(name)
+            targets = [Path(SPARK) / target for _, target in REGISTRY]
+            try:
+                current = sparklib.SHOWN.read_text().split()[:2] == [which, family]
+            except OSError:
+                current = False
+            if not current or not all(t.is_file() for t in targets):
+                before = [_bytes(t) for t in targets]
+                render(name)
+                changed = before != [_bytes(t) for t in targets]
+        theme = load(name)
+    except (KeyError, ValueError, OSError) as exc:
+        sparklib.log(f"sync: {conf['THEME']}: {exc}")
+        return 1
+    if changed:
+        sparklib.log(f"sync: now showing {name}")
+        sparklib.render_notify_icons(theme)
+        reload_tmux()
+    if not files_only and sparklib.on_i3():
+        if changed:
+            reload_desktop(gentle=True)
+        elif DUNST_STALE.exists() and _running("dunst"):
+            restart_dunst(gentle=True)
+        tell_apps(theme)
+        start_daylight()
+    return 10 if changed else 0
+
+
+def _bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+# Browsers, Electron apps and GTK 4 apps ask the desktop portal whether to be light or dark,
+# and the portal reads GNOME's color-scheme setting. It is GNOME's, so its own value is kept in
+# SCHEME_SAVED while ours is in force and put back when i3 ends: by spark-session, and by
+# spark-daylight should that not get to it.
+SCHEME = ("org.gnome.desktop.interface", "color-scheme")
+SCHEME_SAVED = sparklib.STATE / "gnome-color-scheme"
+SCHEMES = ("default", "prefer-dark", "prefer-light")
+
+
+def _gsettings(*args: str) -> str | None:
+    try:
+        res = subprocess.run(["gsettings", *args], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return res.stdout.strip().strip("'") if res.returncode == 0 else None
+
+
+def tell_apps(theme: dict[str, str]) -> None:
+    """Set the colour scheme apps are told to THEME's, remembering GNOME's own."""
+    want = f"prefer-{theme['mode']}"
+    have = _gsettings("get", *SCHEME)
+    if have is None or have == want:
+        return
+    try:
+        saved = SCHEME_SAVED.read_text().strip()
+    except OSError:
+        saved = ""
+    if saved not in SCHEMES:
+        sparklib.atomic_write(SCHEME_SAVED, have + "\n")
+        saved = have
+    if _gsettings("set", *SCHEME, want) is not None and want == saved:
+        SCHEME_SAVED.unlink(missing_ok=True)       # GNOME's own value again: nothing to put back
+
+
+def restore_apps() -> int:
+    """`restore-scheme`: i3 has ended, so GNOME gets its own color-scheme back."""
+    try:
+        saved = SCHEME_SAVED.read_text().strip()
+    except OSError:
+        return 0
+    if saved in SCHEMES and _gsettings("set", *SCHEME, saved) is None:
+        return 1                                    # kept: the next login tries again
+    SCHEME_SAVED.unlink(missing_ok=True)
+    return 0
+
+
+def start_daylight() -> None:
+    """spark-daylight runs while the clock decides, or while GNOME has a setting to get back."""
+    daemon = Path(SPARK) / "bin/spark-daylight"
+    if ((sparklib.appearance() == "auto" or SCHEME_SAVED.exists()) and os.access(daemon, os.X_OK)
+            and not _running("spark-daylight")):
+        _detach([str(daemon)])
 
 
 # --------------------------------------------------------------------- check
 
 def validate(name: str) -> tuple[list[str], list[str]]:
-    """(errors, warnings) for one theme file."""
+    """(errors, warnings) for one theme file (midnight, midnight-light)."""
     errors: list[str] = []
     warns: list[str] = []
-    raw = sparklib.load_theme(name)
+    raw = sparklib.read_theme(name)
     for key in COLOR_KEYS:
         val = raw.get(key)
         if val is None:
@@ -525,16 +945,27 @@ def validate(name: str) -> tuple[list[str], list[str]]:
     if wallpaper and not (os.path.isabs(wallpaper) and os.path.isfile(wallpaper)):
         warns.append(f"wallpaper '{wallpaper}' is not a file")
     if not errors:
-        for fg, bg, need in CONTRAST_RULES:
-            ratio = contrast(raw[fg], raw[bg])
+        pal = {**raw, "row": selected_row(raw)}
+        for fg, bg, need in CONTRAST_RULES + (LIGHT_RULES if is_light(raw) else []):
+            ratio = contrast(pal[fg], pal[bg])
             if ratio < need:
                 warns.append(f"{fg} on {bg} is {ratio:.1f}:1 (want {need:g}:1)")
+        if split_id(name)[1] == "light" and not is_light(raw):
+            warns.append(f"bg {raw['bg']} is dark, but this is a light version")
+        if is_light(raw) and luminance(raw["bg"]) > PAPER_MAX:
+            warns.append(f"bg {raw['bg']} glares: an off-white is easier on the eyes "
+                         f"(luminance {luminance(raw['bg']):.2f}, want {PAPER_MAX:g} at most)")
     return errors, warns
+
+
+def every_theme() -> list[str]:
+    """Every theme file's id: each theme, then its light version if it has one."""
+    return [t for n in sparklib.theme_names() for t in dict.fromkeys((n, sparklib.theme_id(n, "light")))]
 
 
 def check(verbose: bool = False) -> int:
     ok = True
-    names = sparklib.theme_names()
+    names = every_theme()
     any_yaru = any(installed("themes", _yaru_gtk(v)) for v in YARU)
     if not any_yaru:
         print("note no Yaru themes installed here, so gtk_theme/icon_theme are not checked")
@@ -562,7 +993,7 @@ def check(verbose: bool = False) -> int:
             for w in warns:
                 print(f"warn {name}: {w}")
             if verbose and not errors:
-                t = sparklib.load_theme(name)
+                t = sparklib.read_theme(name)
                 print("     " + "  ".join(f"{fg}/{bg} {contrast(t[fg], t[bg]):.1f}" for fg, bg, _ in CONTRAST_RULES))
     return 0 if ok else 1
 
@@ -601,7 +1032,7 @@ def stale_swatches(names: list[str]) -> list[str]:
         card = _mtime(d / f"{name}.png")
         newest = _mtime(theme_file(name))
         try:
-            wallpaper = sparklib.load_theme(name).get("wallpaper")
+            wallpaper = sparklib.read_theme(name).get("wallpaper")
         except OSError:
             wallpaper = None
         if wallpaper:
@@ -630,11 +1061,12 @@ def find_python(mods: tuple[str, ...]) -> str | None:
 
 
 def ensure_swatches(names: list[str], force: bool = False, prune: bool = False) -> dict[str, str]:
-    """name -> card path for every theme that has one (drawing missing or stale ones).
-    prune: also delete the cards of themes that are gone (names is every theme)."""
+    """theme id -> card path for each of NAMES that has one (drawing missing or stale ones).
+    prune: also delete the cards of themes that are gone."""
     if prune:
+        keep = set(every_theme())
         for card in swatch_dir().glob("*.png"):
-            if card.stem not in names:
+            if card.stem not in keep:
                 try:
                     card.unlink()
                 except OSError:
@@ -864,19 +1296,25 @@ def pick() -> int:
     if not os.environ.get("DISPLAY"):
         return die("the picker needs an X display; over SSH use `spark-theme list` and "
                    "`spark-theme apply NAME`", 1)
-    current = sparklib.load_conf()["THEME"]
-    names, labels, from_picture = [], [], []
+    current = split_id(sparklib.load_conf()["THEME"])[0]
+    which = sparklib.shown()              # the cards show the version on screen
+    names, ids, labels, from_picture = [], [], [], []
     for name in sparklib.theme_names():
         try:
-            t = load(name)
-        except (OSError, ValueError):
+            if which == "light":
+                ensure_light(name)
+            theme_id = sparklib.theme_id(name, which)
+            t = load(theme_id)
+        except (KeyError, OSError, ValueError):
             continue
         names.append(name)
+        ids.append(theme_id)
         labels.append(t.get("name") or name)
         from_picture.append(bool(t.get("wallpaper")))
     if not names:
         return die("no themes in themes/", 1)
-    cards = ensure_swatches(names, prune=True)
+    drawn = ensure_swatches(ids, prune=True)
+    cards = {n: drawn[i] for n, i in zip(names, ids) if i in drawn}
     rows = []
     for name, label, pic in zip(names, labels, from_picture):
         text = sparklib.pango(label)
@@ -1166,13 +1604,19 @@ def theme_text(label: str, image: str, pal: dict[str, str], gtk: str, icons: str
         f"icon_theme={icons}",
         "",
     ]
+    return "\n".join(lines + palette_lines(pal))
+
+
+def palette_lines(pal: dict[str, str]) -> list[str]:
+    """A theme file's colours: the interface, the terminal, then cursor and selection."""
     groups = [["bg", "bg_dark", "bg_alt", "bg_hl", "border", "fg", "fg_dim", "muted", "accent",
                "accent2", "on_accent", "urgent", "warn", "ok", "info"],
               [f"color{i}" for i in range(16)],
               ["cursor", "cursor_text", "selection_bg", "selection_fg"]]
+    lines: list[str] = []
     for group in groups:
         lines += [f"{k}={pal[k]}" for k in group] + [""]
-    return "\n".join(lines)
+    return lines
 
 
 def preview(pal: dict[str, str]) -> str:
@@ -1191,7 +1635,7 @@ def preview(pal: dict[str, str]) -> str:
 
 def from_image(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="spark-theme from-image",
-                                 description="Build a dark theme from a picture's colours.")
+                                 description="Build a theme, dark and light, from a picture's colours.")
     ap.add_argument("image", help="a picture file (JPEG, PNG, WebP, ...)")
     ap.add_argument("--name", help="theme name (default: from the file name)")
     ap.add_argument("--apply", action="store_true", help="switch to the new theme right away")
@@ -1221,6 +1665,8 @@ def from_image(argv: list[str]) -> int:
     theme_id = slug(args.name or "") or slug(label) or slug(Path(image).stem) or "picture"
     if theme_id in BUILTIN:
         return die(f"'{theme_id}' is a built-in theme; pick another --name")
+    if theme_id.endswith(sparklib.LIGHT):     # NAME-light.theme is where NAME's light version goes
+        return die(f"names ending in {sparklib.LIGHT} are kept for light versions; pick another --name")
     dest = theme_file(theme_id)
     if dest.exists() and not args.force:
         try:
@@ -1242,14 +1688,16 @@ def from_image(argv: list[str]) -> int:
     gtk, icons = yaru_for(pal["accent"])
     dest.parent.mkdir(parents=True, exist_ok=True)
     sparklib.atomic_write(dest, theme_text(label, image, pal, gtk, icons))
+    ensure_light(theme_id)
+    light = sparklib.theme_id(theme_id, "light")
     try:
-        draw_swatches([theme_id])
+        draw_swatches([theme_id, light])
     except Exception:  # noqa: BLE001  (the card is a nicety)
         pass
 
-    print(f"wrote themes/{theme_id}.theme  ({label}, from {Path(image).name})")
+    print(f"wrote themes/{theme_id}.theme and {light}.theme  ({label}, from {Path(image).name})")
     if sys.stdout.isatty():
-        print(preview(pal))
+        print(preview(pal) + "\n\n" + preview(sparklib.read_theme(light)))
     print(f"  accent {pal['accent']}  accent2 {pal['accent2']}  GTK {gtk}  "
           f"fg/bg {contrast(pal['fg'], pal['bg']):.1f}:1  accent/bg {contrast(pal['accent'], pal['bg']):.1f}:1")
     sparklib.log(f"theme {theme_id} made from {image}")
@@ -1269,18 +1717,28 @@ def main(argv: list[str]) -> int:
         print(__doc__.strip())
         return 0
     if cmd == "list":
-        current = sparklib.load_conf()["THEME"]
+        current = split_id(sparklib.load_conf()["THEME"])[0]
         for n in sparklib.theme_names():
             print(("* " if n == current else "  ") + n)
         return 0
     if cmd == "current":
         print(sparklib.load_conf()["THEME"])
         return 0
+    if cmd in ("light", "dark", "auto", "toggle") and not rest:
+        return switch(cmd)
+    if cmd == "status":
+        return status()
+    if cmd == "sync":
+        return sync(files_only="--files" in rest)
+    if cmd == "restore-scheme":       # internal: spark-session and spark-daylight, after i3
+        return restore_apps()
     if cmd == "render":
         name = rest[0] if rest else sparklib.load_conf()["THEME"]
-        if name not in sparklib.theme_names():
-            return die(f"no such theme '{name}' (have: {', '.join(sparklib.theme_names())})")
         try:
+            if not theme_file(name).is_file():
+                return die(f"no such theme '{name}' (have: {', '.join(sparklib.theme_names())})")
+            if not rest or split_id(name)[1] != "light":
+                name = wanted_id({**sparklib.load_conf(), "THEME": name})
             for target in render(name):
                 print(f"rendered {target}")
         except (KeyError, ValueError, OSError) as exc:
@@ -1297,8 +1755,8 @@ def main(argv: list[str]) -> int:
         return from_image(rest)
     if cmd == "swatch":
         force = "--force" in rest
-        names = [a for a in rest if not a.startswith("-")] or sparklib.theme_names()
-        unknown = [n for n in names if n not in sparklib.theme_names()]
+        names = [a for a in rest if not a.startswith("-")] or every_theme()
+        unknown = [n for n in names if n not in every_theme()]
         if unknown:
             return die(f"no such theme: {', '.join(unknown)}")
         cards = ensure_swatches(names, force=force)

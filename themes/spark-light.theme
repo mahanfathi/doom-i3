@@ -1,0 +1,45 @@
+# Spark Light: Spark by day. Off-white paper with a breath of green, and NVIDIA green (#76b900)
+# darkened until it reads as text. The light version of spark.theme; see midnight-light.theme
+# for how the keys work in a light theme.
+name=Spark Light
+wallpaper_style=contours
+gtk_theme=Yaru-nvidia
+icon_theme=Yaru-nvidia
+
+bg=#e1e4de
+bg_dark=#d7dbd4
+bg_alt=#cfd3cb
+bg_hl=#bfc4ba
+border=#a2a99c
+fg=#1a211c
+fg_dim=#3a443f
+muted=#667068
+accent=#3c6000
+accent2=#00579f
+on_accent=#e1e4de
+urgent=#b0020c
+warn=#774d00
+ok=#1b6400
+info=#00579f
+
+color0=#cfd3cb
+color1=#af1119
+color2=#376200
+color3=#6f5300
+color4=#0057a6
+color5=#832cab
+color6=#006258
+color7=#3a443f
+color8=#667068
+color9=#c8101c
+color10=#3f7000
+color11=#805f00
+color12=#0064bc
+color13=#9631c5
+color14=#007165
+color15=#1a211c
+
+cursor=#3c6000
+cursor_text=#e1e4de
+selection_bg=#bec9b4
+selection_fg=#1a211c

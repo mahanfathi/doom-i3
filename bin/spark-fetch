@@ -8,7 +8,7 @@ usage:
   spark-fetch --center     centre it in the terminal
   spark-fetch --hold       centre it, redraw on resize, close with q, Esc or Enter
   spark-fetch --size       print "COLUMNS ROWS", the terminal size it needs
-  spark-fetch --theme N    colours of themes/N.theme instead of the current theme
+  spark-fetch --theme N    the colours of theme N instead (N-light: its light version)
   spark-fetch -h|--help    this text
 
 Works over SSH without X. Colours are 24-bit when COLORTERM is truecolor or 24bit, else
@@ -733,7 +733,9 @@ class Paint:
             return "\x1b[0m" + self.fg(self.rgb(key))
         if role.startswith("grad:"):
             return self.fg(blend(self.rgb("accent2"), self.rgb("accent"), float(role[5:])))
-        return self.fg(self.rgb(self.KEYS.get(role, "fg")))
+        if role not in self.KEYS:
+            return "\x1b[39m"   # the terminal's own text colour: readable over SSH too, light or dark
+        return self.fg(self.rgb(self.KEYS[role]))
 
     @property
     def reset(self) -> str:
@@ -918,7 +920,7 @@ def compose(args: dict, cols: int | None) -> list[str]:
     except OSError:
         theme = dict(FALLBACK)
     plain = args["plain"]
-    mode = "none" if plain else colour_mode()
+    mode = "none" if plain else sparklib.colour_mode()
     p = Paint(theme, mode)
     rows = gather(theme_id, theme, plain or mode == "none")
     maxw = cols if cols else 1000
@@ -939,14 +941,6 @@ def compose(args: dict, cols: int | None) -> list[str]:
     info = info + [""] * (h - len(info))
     return [(lg + " " * (MARK_W - width(lg)) + " " * GAP + inf).rstrip() if inf else lg.rstrip()
             for lg, inf in zip(logo, info)]
-
-
-def colour_mode() -> str:
-    if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
-        return "none"
-    if os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit"):
-        return "true"
-    return "16"
 
 
 def terminal_size() -> tuple[int, int] | None:
@@ -1034,7 +1028,7 @@ def main(argv: list[str]) -> int:
         else:
             print(f"spark-fetch: unknown option '{a}' (see spark-fetch -h)", file=sys.stderr)
             return 2
-    if args["theme"] and args["theme"] not in sparklib.theme_names():
+    if args["theme"] and not (sparklib.SPARK / "themes" / f"{args['theme']}.theme").is_file():
         print(f"spark-fetch: no theme '{args['theme']}'", file=sys.stderr)
         return 2
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)

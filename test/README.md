@@ -71,6 +71,7 @@ trees still give useful results.
 | keymap | the i3 config against DESIGN.md section 7, binding by binding (`test/fixtures/keymap.txt`) |
 | keys | `spark-keys --print` for every page; median time of `--print all` under 150 ms; no crash on odd i3/tmux configs (`test/fixtures/*-odd.conf`) or with neither file |
 | mod | `MOD=alt` (DESIGN.md section 19), on a copy whose spark.conf says so: bash and python read MOD alike and an unknown value means super (logged); `spark_keys` and `sparklib.keys` agree, and super changes no text; `i3 -C` on the config as i3 loads it with Alt (`i3 -C` never reads X resources); no key bound twice in one mode with super or alt (`checks.py i3-dupes`); the cheatsheet, palette and `-h` texts say Alt (rofi's own `Super+1…0` and the window screenshot's `Super+PrtSc` stay); exactly the three app keys i3 then takes are marked "taken by i3" (none with super); the rofi close keys spark-keys and spark-palette pass are Alt's; spark-mark's notifications and footer, spark-launch's force-kill notice and spark-theme's message say Alt (stand-ins record them). On Xvfb: `spark_mod_apply` merges `spark.mod`/`spark.alt` once; a real i3 with the real config loads Alt (with `Mod4+Print`, no Alt+PrtSc chord), then Super after MOD=super and a reload; rofi takes the Alt close keys. The toggle (section 19.5): `spark-input mod` without a display prints, saves (keeping spark.conf's comment column) and toggles MOD, names the reload key that still runs and refuses a bad value; the palette's "Toggle: Main key" row and the cheatsheet's System-mode `m` row show the right key and state for super and alt |
+| appearance | light and dark (DESIGN.md section 20): `checks.py terminals` starts real vims in pseudo-terminals of other colours (dark, white, silent, tmux, an editor's, plain SSH) and checks what they paint, btop's background and which text may use 24-bit colour; `checks.py daylight` compares `lib/daylight.py` with almanac sunrises and sunsets in four cities, and checks polar day and night, fixed hours over midnight and over a clock change, the time zone's city, bad values and how long a hand switch holds; every theme has a light version, and `spark-theme check` has no warning about one; `spark-theme light`, `toggle`, `auto` and `status` without a display, on a copy; light and back leaves all 13 generated files as they were; `spark-theme sync` follows an edited spark.conf, then finds nothing to do; the palette's rows and the cheatsheet's System-mode `d` row |
 | display | `spark-display status` on captured `xrandr` output (`test/fixtures/xrandr-*.txt`) |
 | spec | the small files (desktop entry, session wrapper, systemd target, portals, mimeapps, xsettingsd, Xresources) contain the lines DESIGN.md sections 13 and 15 require (xsettingsd's GTK and icon themes are the theme's Yaru variant) |
 | install | `install.sh --no-fonts --no-wallpaper` in a scratch HOME: links point into the repo (`~/.config/cava` included), the user's old config is backed up, `~/.vimrc` is linked (there was none) and the user's `~/.tmux.conf` gets exactly one theme line, a second run backs up nothing and adds no second line, `uninstall.sh` restores it all (the `~/.tmux.conf`, which has a Latin-1 byte and no final newline, byte for byte: `cmp`); a `~/.tmux.conf` linking to nothing is left alone by both scripts |
@@ -82,7 +83,7 @@ trees still give useful results.
 | alacritty | `alacritty -vv` with the config: no warnings or unused keys, `theme.toml` imported |
 | rofi | no key bound twice (rofi only reports that in a dialog); no unknown `configuration{}` options; each theme parses (spark, launcher, keys, palette, menu, clip, power, confirm, themes, wallpaper, mark, colors); a live `rofi -show drun` (and each theme that changes options) opens a menu, not the error dialog |
 | polybar | each `[bar/…]` starts under i3 and draws, with no errors or warnings |
-| picom | `picom-legacy.conf`: options known to picom 10, and the apt picom runs it; the rendered `picom.conf` runs under the vendored v13 with and without animations (SKIP when `vendor/bin/picom` cannot run here) |
+| picom | `picom-legacy.conf`: options known to picom 10, and the apt picom runs it; the rendered `picom.conf` runs under the vendored v13 with and without animations (SKIP when `vendor/bin/picom` cannot run here); the vendored build has every patch in `vendor/patches`, and no rule cuts the windows' shadows at the bar |
 | dunst | starts with the generated dunstrc and shows notifications, no config warnings |
 | dbus | on private session buses: a notification starts dunst under i3 and nothing under GNOME's environment; also when install.sh linked the service file into a bus that was already running (it must ask the bus to reload) |
 | on-i3 | `spark_on_i3` and `sparklib.on_i3` ask the X server: an X display without i3 is not i3's whatever `XDG_CURRENT_DESKTOP` says (and `spark-compositor on` refuses there), one with i3 is (and `spark-input caps-reapply` acts under `XDG_CURRENT_DESKTOP=ubuntu:GNOME`); without X the environment decides |
@@ -103,8 +104,9 @@ launcher with its image panel) → `Super+r` resize mode → `Super+o` open mode
 `spark-showcase` (open, open again, close) → the power menu → `Super+Shift+w` wallpaper
 picker → the theme picker (`Esc` changes nothing) → `Super+c` clipboard (after `copyq add`)
 → `spark-theme apply spark` (bar redrawn, picom still v13) → `Super+z` zen and back →
-`Super+x` system mode → `Super+x`, `m` switches the main key to the other one, and that key's `x`, `m` switches back → `Super+Shift+x` lock (i3lock-color, or i3lock without the vendored
-build), then `pkill -x 'i3lock(-color)?'`.
+`Super+x` system mode → `Super+x`, `m` switches the main key to the other one, and that key's `x`, `m` switches back → `Super+x`, `d` switches everything to light (measured on the screen, and in what apps are told), and nothing outlines the bar there (no step where the windows' shadows meet it, none on its items), then `spark-theme auto` with `DAYLIGHT` moved to other hours: `spark-daylight` turns it dark by itself → `Super+Shift+x` lock (i3lock-color, or i3lock without the vendored
+build), then `pkill -x 'i3lock(-color)?'` → at the very end i3 exits, and `color-scheme` must be
+what GNOME had before.
 
 With `SPARK_TEST_MOD=alt` (or `run.sh --mod alt`) the scenario first sets `MOD=alt` in the
 copy's spark.conf, then presses Alt wherever the walk above presses Super, and adds six
@@ -118,7 +120,8 @@ chord). Without it the walk is exactly as above.
 Both parts pin `MOD` in the repo copy, whose spark.conf is copied from yours: lint sets it to
 `super` (its MOD=alt checks make their own copy, and an `INFO` line says when it had to),
 the scenario to `SPARK_TEST_MOD` (`super` unless set). So `MOD=alt` in your spark.conf does
-not change a default run.
+not change a default run. `APPEARANCE` is pinned to `dark` in both for the same reason: with
+`auto` the results would depend on the hour.
 
 Each verdict comes from real state, not the screenshot: i3's tree, binding state and
 workspace rects, visible X windows (`xdotool search`), processes, the session bus and
@@ -182,7 +185,7 @@ The image keeps man pages, but `man` is Ubuntu's "minimized" stub there; use
 | `lint.sh`, `scenario.sh` | the two parts |
 | `xvfb.sh` | starts a private Xvfb (sourced by both parts, or run a command under it) |
 | `checks.py` | static checkers used by lint (keymap, rofi bindings/options, picom options, …) |
-| `shims/` | `systemctl` (logs and succeeds), `rofi` (records argv, exit status and stderr of each call), `picom` (scenario only: the apt picom with the xrender backend, see above), `wpctl` (scenario only: a fake sink and source for `spark-osd`) |
+| `shims/` | `systemctl` (logs and succeeds), `rofi` (records argv, exit status and stderr of each call), `picom` (scenario only: the apt picom with the xrender backend, see above), `wpctl` (scenario only: a fake sink and source for `spark-osd`), `gsettings` (scenario only: keeps GNOME's `color-scheme` in a file, any other key fails) |
 | `fixtures/` | canonical keymap, odd configs for spark-keys, captured `xrandr` outputs, an excerpt of ibus's `simple.xml` |
 
 When DESIGN.md section 7 changes, update `fixtures/keymap.txt` in the same commit.

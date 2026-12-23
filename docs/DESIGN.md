@@ -54,8 +54,10 @@ deliberately and say why.
    `$SPARK/backups/<YYYYmmdd-HHMMSS>/<same relative path>`. Make it idempotent and never
    delete user data.
 5. **Never read, print or source secrets** (`~/.config/credentials`, tokens, env dumps).
-6. **GNOME keeps working unchanged.** Nothing here changes gsettings or the user's
-   `mimeapps.list`, and nothing is installed into `~/.config/autostart`. Desktop-specific
+6. **GNOME keeps working unchanged.** Nothing here changes the user's `mimeapps.list` or
+   gsettings, except that the session borrows `color-scheme`, the one place apps look for
+   light or dark, and puts it back when it ends (§20.4). Nothing is installed into
+   `~/.config/autostart`. Desktop-specific
    behaviour goes in i3-only places (`i3-mimeapps.list`, `i3-portals.conf`, xsettingsd
    started by our session). The one file that reaches GNOME on purpose is the user D-Bus
    service `org.freedesktop.Notifications.service` (§8): it shadows dunst's own
@@ -182,6 +184,12 @@ Added by the fourth pass (§19):
   else means super and is logged (`spark_mod_apply`). It applies at the next i3 reload,
   restart or login (§19.1). The window screenshot stays `Super+PrtSc` either way.
 
+Added by the fifth pass (§20):
+- `APPEARANCE` (dark|light|auto, default dark, any case): which version of THEME shows. `auto`
+  is light while DAYLIGHT says it is day. Anything else means dark and is logged (`sync`).
+- `DAYLIGHT` (sun|LAT,LON|HH:MM-HH:MM, default sun): when `auto` is light. Anything else, and
+  `sun` in a time zone without a city, means 07:00-19:00.
+
 Read with bash `. lib/spark.sh` (variables appear) or `sparklib.load_conf()`. Persist toggles
 with `spark_conf_set KEY VALUE` / `sparklib.conf_set`.
 
@@ -201,7 +209,10 @@ Template placeholders (rendered by `bin/spark-theme`):
 `{{key}}` → `#rrggbb`; `{{key.hex}}` → `rrggbb`; `{{key.rgb}}` → `r,g,b`;
 `{{key.argb:AA}}` → `#AArrggbb` (polybar); `{{key.rgba:AA}}` → `#rrggbbAA` (rofi/dunst);
 `{{theme}}` = theme id, `{{name}}` = display name; string keys (`{{gtk_theme}}`) render as
-they are. Unknown keys are a hard error.
+they are. Unknown keys are a hard error. `derived()` adds a few values that differ between a
+light and a dark theme (`{{mode}}`, `{{papirus}}`, `{{shadow_opacity}}`, `{{soft}}`,
+`{{fg_soft}}`, `{{twin_bg}}`, `{{island}}`, `{{indexed_colors}}`; its docstring has the list).
+`themes/NAME-light.theme` is the light version of NAME (§20.1); `THEME` always names NAME.
 Each template starts with a comment, in its own syntax, saying it is generated from
 `templates/<file>` and should not be edited. `bin/spark-theme check` validates all themes.
 
@@ -234,14 +245,18 @@ urgent, warn, ok, info, bg-trans` (bg-trans = `{{bg.rgba:f2}}`), plus the v2 men
 tokens (§17.4): `accent-soft` = `{{accent.rgba:29}}` (selection fill), `fg-soft` =
 `{{fg.rgba:b8}}` (secondary text), and the linear gradients `bg-sheen` (a window's top light),
 `panel-fallback`, `panel-glow`, `panel-scrim` (the launcher's image panel). rofi 1.7.5 rejects
-`@variables` inside `linear-gradient()`, so every gradient lives in the template.
+`@variables` inside `linear-gradient()`, so every gradient lives in the template. The file also
+ends with a small `configuration { }` block, for the two options that depend on light or dark:
+`icon-theme` and the alpha of the secondary text in `window-format`. (Every menu imports the
+file last, and rofi keeps the last value it reads.)
 
 `spark-theme apply NAME` re-renders, sets THEME, draws the notification glyphs
 (`sparklib.render_notify_icons`, also run by `render`), re-sources the tmux theme in a
 running tmux (`tmux -N source-file -q`, only while the user's tmux config still sources
 it; never starts a server; needs no X), then reloads i3, polybar (`launch.sh`), dunst,
 xrdb, xsettingsd (SIGHUP), picom (`spark-compositor reload`, if it runs), a running cava
-(SIGUSR2) and the wallpaper (`spark-wallpaper set`). Alacritty live-reloads its import and
+(SIGUSR2), running zathuras (`SourceConfig` on D-Bus) and the wallpaper (`spark-wallpaper
+set`). btop 1.3 cannot re-read a theme (SIGUSR2 would end it): it follows on its next start. Alacritty live-reloads its import and
 running vims check the scheme's mtime every 2 s (and on FocusGained). The live reload
 happens only on a display i3 runs (`i3 --get-socketpath`): elsewhere (a GNOME terminal,
 SSH) apply renders, sets THEME and says so, starting no bar or picom. When `i3-msg reload`
@@ -368,7 +383,7 @@ command and then shows the level as a card; §9)
 not System mode)
 | `$mod+o` | `mode "$mode_open"` | Open mode: launch an app with one key |
 | `$mod+Shift+x` | `exec --no-startup-id $bin/spark-lock` | Lock the screen now |
-| `$mod+x` | `mode "$mode_system"` | System mode: lock / log out / main key / reboot / power off |
+| `$mod+x` | `mode "$mode_system"` | System mode: lock / log out / light or dark / main key / reboot / power off |
 | `$mod+Shift+p` | `exec --no-startup-id $bin/spark-display auto` | Re-detect monitors |
 | `$mod+Shift+c` | `reload` | Reload i3 config |
 | `$mod+Shift+r` | `restart` | Restart i3 in place (keeps windows) |
@@ -389,8 +404,9 @@ also exits on `Escape`, `Return` and `Ctrl+bracketleft`):
   each runs `exec --no-startup-id $bin/spark-launch <target>; mode "default"` with targets
   `terminal, browser, files, files-gui (Shift+f), editor, monitor, gpu, claude, dashboard,
   settings, audio, network, visualizer (v), vpn-status (Shift+v), fetch (i)`.
-- `$mode_system` = `SYSTEM  l lock · e log out · m main key super/alt · shift+r reboot · shift+s power off · esc cancel`:
-  `l` → `spark-lock`, `e` → `spark-power logout`, `m` → `spark-input mod-toggle` (§19.5), `Shift+r` → `spark-power reboot`,
+- `$mode_system` = `SYSTEM  l lock · e log out · d light/dark · m super/alt · shift+r reboot · shift+s power off · esc cancel`:
+  `l` → `spark-lock`, `e` → `spark-power logout`, `d` → `spark-theme toggle` (§20),
+  `m` → `spark-input mod-toggle` (§19.5), `Shift+r` → `spark-power reboot`,
   `Shift+s` → `spark-power poweroff` (spark-power confirms), each then `mode "default"`.
 
 Mouse: `floating_modifier $mod`, `tiling_drag modifier titlebar`.
@@ -508,7 +524,7 @@ All of them take `-h`. Behaviour must match, because other files call them.
   server start (`hide` alone does not) and makes Esc and `close_on_unfocus` hide it, where
   "minimize" would leave it on screen under i3) → `dex --autostart
   --environment i3` → `spark-autotile`, `spark-hotplug` and (with `WS_ICONS=on`)
-  `spark-wsnames` daemons → a one-time welcome card (the three keys in the accent, padded
+  `spark-wsnames` daemons → `spark-theme sync` (light or dark, §20.4) → a one-time welcome card (the three keys in the accent, padded
   to one column, category `x-spark.plain`, no icon) recorded under `$SPARK_STATE`. A full
   start also clears the `picom-*.crashed` markers. The xrdb step also runs `spark_mod_apply`
   (§19): when `MOD`'s resources had to change (MOD edited since, or a plain-i3 login), i3
@@ -542,6 +558,9 @@ All of them take `-h`. Behaviour must match, because other files call them.
   (`SPARK_XRANDR_FIXTURE=file`).
 - `spark-hotplug`: python3-xlib daemon. Selects RandR screen/output change events on the
   root window, debounces them (1.5 s) and runs `spark-display auto`. Single instance.
+- `spark-daylight`: python3 daemon that switches light and dark by the clock while
+  APPEARANCE=auto, and gives GNOME its `color-scheme` back when i3 ends (§20.3). Started by
+  spark-theme when there is something to do. Single instance.
 - `spark-ime [toggle|status|start|engines]`: `start` runs `ibus-daemon -drxR` if it exists
   and is not running, then selects the first engine. The engines are `IME_ENGINES`; with
   `auto` (the default) GNOME's input sources, read with `gsettings get
@@ -697,13 +716,14 @@ All of them take `-h`. Behaviour must match, because other files call them.
   everything in one `copyq eval` call. Selecting runs `copyq select <row>` (puts it on the
   clipboard) and notifies. Starts the copyq server if needed (`copyq --start-server hide`).
   `clear` empties the history.
-- `spark-theme [pick|list|current|render [NAME]|apply NAME|check [--verbose]|from-image IMAGE
-  [--name NAME] [--apply] [--force]|swatch [--force] [NAME...]]`: no argument opens the
+- `spark-theme [pick|list|current|render [NAME]|apply NAME|light|dark|auto|toggle|status|
+  sync [--files]|check [--verbose]|from-image IMAGE [--name NAME] [--apply] [--force]|
+  swatch [--force] [NAME...]]` (light to sync: §20.4): no argument opens the
   picker (`config/rofi/themes.rasi`): a 4-column grid of 192 px preview cards cached in
   `${XDG_CACHE_HOME:-~/.cache}/spark-desktop/swatches/<theme>.png`; Ctrl+h/l, ←/→ or Tab
   between cards, Ctrl+j/k or ↑/↓ by row, type to filter, Enter applies. `from-image`
-  builds a dark theme from a picture (k-means in OKLab, every contrast rule guaranteed) into
-  `themes/<slug>.theme`, re-run to regenerate, never overwriting the four built-ins (or a
+  builds a theme from a picture (k-means in OKLab, every contrast rule guaranteed) into
+  `themes/<slug>.theme` and its light version (§20.1), re-run to regenerate, never overwriting the four built-ins (or a
   hand-made theme without `--force`). Applying a theme made from a picture also sets
   `WALLPAPER_STYLE=theme`, so its picture shows even after a style was pinned. The
   palette's "Theme: From a picture…" (`spark-palette --from-image`) asks for the picture in
@@ -772,7 +792,7 @@ Two bar sections, launched once per monitor by `launch.sh` with `MONITOR=<name>`
 `[bar/main]` (picom running) is a fully transparent window, height 32, with transparent
 borders of 16 px top/left/right (a 48 px window, strut 48). It holds rounded translucent
 islands drawn with the half discs U+E0B6/U+E0B4 (made at runtime, env `BAR_CAP_L/R`) in
-colors.ini's `island` (bg_alt at ~92 % alpha): left = launcher + workspace pills + mode-hint
+colors.ini's `island` (bg_alt, or by day bg, at ~92 % alpha): left = launcher + workspace pills + mode-hint
 pill, then a title island; centre = the clock; right = the status groups. `[bar/solid]`
 (no compositor) is the same bar as one opaque `bg_dark` strip, 32 px, flush with the screen
 edges. Island edges line up with the window edges below (i3 gaps 6 + 10, so windows start at
@@ -872,10 +892,12 @@ every icon. Modules:
 
 Rofi script mode with `palette.rasi` (top-centre, 16 % from the top, 800 px wide, 11 lines,
 key hints in a footer). Rows: icon, title, and a soft hint (the keybinding, if any); a
-toggle's state in brackets. The state and hint are in the font's light weight
-(`<span weight="light">`): rofi 1.7.5 matches the raw row markup, so the markup must hold
-no digit or i3 word (with `alpha="72%"`, typing `workspace 2` matched a toggle through the
-2 of 72 and ran it). Matching is `-matching normal -tokenize` (every word, any order).
+toggle's state in brackets. The state and hint are one weight thinner than the title
+(`<span weight="book">`, drawn with the font's Regular): rofi 1.7.5 matches the raw row
+markup, so the markup must hold no digit and no word a row is found by. With `alpha="72%"`,
+typing `workspace 2` matched a toggle through the 2 of 72 and ran it; with `weight="light"`,
+`light` matched every row. `test/lint.sh` compares the markup with every row's words.
+Matching is `-matching normal -tokenize` (every word, any order).
 `Super+;` and `Super+:` close it again (`-kb-cancel`; `Alt+;` and `Alt+:` with `MOD=alt`, and
 the hints follow `MOD` too, §19). The icons are nf-md glyphs drawn in
 the theme's accent2 (`glyph_icon`, cached per colour in `~/.cache/spark-desktop/glyphs/`;
@@ -946,8 +968,8 @@ as in the shell.
   title bars 6; large soft shadows (radius 28, opacity 0.55); the focused window's shadow is
   `accent` (a faint glow, cross-faded over 220 ms; urgent windows glow `urgent`); dual_kawase
   blur (strength 6) behind translucent windows. Dock/Polybar, desktop, menus, GTK CSD
-  frames, slop and i3lock get no corners, shadow or blur (the dock also `clip-shadow-above`;
-  the bar draws its own islands). Hidden tabs are opacity 0. No inactive dimming. Its rules
+  frames, slop and i3lock get no corners, shadow or blur (the bar draws its own islands, and
+  windows' shadows fade out behind them, §17.2). Hidden tabs are opacity 0. No inactive dimming. Its rules
   `@include "animations.conf"` (static, `config/picom/animations.conf`): open ~180 ms (scale
   0.94 + fade), tiling geometry ~200 ms (never for floating windows, so drags stay exact),
   notifications fly in from the right (220 ms) and out (160 ms), rofi pops in ~120 ms, the
@@ -984,7 +1006,7 @@ as in the shell.
   `recolor-keephue`, Nerd font, half-page `Ctrl+d`/`Ctrl+u`, and `i` toggles recolor.
 - **ranger rc.conf:** small. `draw_borders both`, `preview_images false`,
   `vcs_aware false`, `show_hidden false`, `confirm_on_delete always`, `line_numbers relative`.
-- **btop.conf seed:** `color_theme = "spark"`, `vim_keys = True`, `theme_background = False`,
+- **btop.conf seed:** `color_theme = "spark"`, `vim_keys = True`, `theme_background = True` (§20.2),
   `rounded_corners = True`, `update_ms = 1500`, and `shown_boxes = "cpu mem net proc"`
   (add `gpu0` if 1.3.0 supports it).
 - **xresources-colors:** `*.foreground/background/cursorColor/color0..15`, plus
@@ -1143,8 +1165,9 @@ i3lock; `COMPOSITOR=off` → flat but tidy.
 (`vendor/Dockerfile`, sources pinned to the release commits) into `vendor/bin/`. Their
 runtime libraries come from `packages.txt` (setup-system.sh). picom is patched with
 `vendor/patches/picom-*.patch`, applied in order on top of the release (`git apply`; the
-build fails if one does not apply). Today there is one: `picom-shadow-spread.patch` adds
-`shadow-spread = N` (grow the window's shape by N px before blurring its shadow; the image
+build fails if one does not apply). Today there are two.
+
+`picom-shadow-spread.patch` adds `shadow-spread = N` (grow the window's shape by N px before blurring its shadow; the image
 grows and shifts by N, so the offsets keep their meaning). A Gaussian blur fades at a
 convex corner: just past a square corner's tip it is about half of what an edge gets
 (shadow radius 28 is sigma 11.7), and while windows had 12 px rounded corners, the
@@ -1157,10 +1180,20 @@ xrender and Mesa glx). The template also centres the shadow (offset-y -28, was
 -22), which had left the top corners darkest, and gives the `focused` rule
 `clip-shadow-above`: i3 never raises a tiled window, so a neighbour stacked above the
 focused one laid its dark shadow on that side of the ring (9 % dimmer before, 21 % with the
-spread; now 0). The glow is still cut flat where the bar's band starts (the bar keeps
-`clip-shadow-above`, or every window's shadow would darken the islands' lower half). Lint
-checks that `vendor/bin/picom --help` lists `--shadow-spread`; an unpatched picom ignores
-the key and only the corners suffer.
+spread; now 0). An unpatched picom ignores the key and only the corners suffer.
+
+`picom-dock-over-shadows.patch` draws a dock window after the windows above it that cover no
+part of it (`raise_docks` in picom's `layout.c`), so that nothing outlines the bar. i3 stacks
+its windows above the bar, so their shadows (up to 36 px, over a 16 px gap) were drawn after
+it. The bar used to have `clip-shadow-above` to keep its islands clean, but that cuts the
+shadows along the edge of the whole transparent window: a clean strip across the wallpaper,
+with a step of 15 of 255 at its lower edge in a light theme. Now the shadows fade out behind
+the islands (no step over 3). A window that covers part of the bar (fullscreen, a floating
+one dragged there) stays above it. On an unpatched picom, the apt one too, the shadows fall
+on the islands' lower edge instead; `clip-shadow-above` must not come back.
+
+Lint compares `vendor/bin/VERSIONS`, which names the patches of the build, with
+`vendor/patches`, and checks that `vendor/bin/picom --help` lists `--shadow-spread`.
 
 Use the vendored binaries only through
 `spark_vendor_bin NAME` (bash) or `sparklib.vendor_bin(NAME)` (python). These return the
@@ -1643,3 +1676,117 @@ mod` alone prints super or alt. Two ways in, both relative to `$mod`, so the sam
 back: System mode's `m` (`$mod+x`, then `m`; the bar's System hint names it, and the
 cheatsheet lists it and can run it), and the palette's "Toggle: Main key (Super ↔ Alt)" row,
 whose state is the current key (`sparklib.mod()`).
+
+## 20. Fifth pass: light and dark (`APPEARANCE`, `DAYLIGHT`)
+
+The user asked for a light mode, switched by hand or by the time of day. Everything the
+themes colour follows, at once and without a new login. `dark` stays the default, and a dark
+desktop looks as it did: its rendered files were compared with the previous commit's, and
+every colour in them is the same.
+
+### 20.1 Two versions of a theme
+
+- `themes/NAME-light.theme` is the light version of `NAME`. `THEME` keeps naming the family
+  (`catppuccin`); APPEARANCE picks the version. `sparklib.theme_id(name)`, `theme_names()`
+  (families only), `load_theme()` and bash `spark_theme_id` / `spark_theme_load` resolve it,
+  so no other script knows about the suffix. `spark-theme apply gruvbox-light` sets both.
+- **Off-white paper.** The first palettes used the light themes' usual near-white
+  backgrounds (luminance 0.86 to 0.92); on a 34-inch screen the user found them blinding. The
+  papers now sit at 0.75 to 0.80, and `spark-theme check` warns above `PAPER_MAX` = 0.8.
+  Catppuccin Latte's hues sit on eggshell instead of its blue-white; Gruvbox Light uses its
+  official "soft" surfaces. Text and accents were darkened with the paper, so every pair
+  still meets its contrast rule.
+- **Rules.** The contrast rules of §6 hold for both versions, and `LIGHT_RULES` adds the
+  pairs that a dark theme meets by itself: coloured text on `bg_alt` and on a menu's selected
+  row, `bg_dark` text on coloured fills, and the 16 terminal colours on `bg`.
+- **Themes without a light version** (your own, or older ones made from a picture) get one
+  the first time it is needed: `light_palette()` keeps the neutrals' tint and every colour's
+  hue, puts them on the same off-white steps, and darkens each colour until its rules hold
+  (OKLCH). The first line of the file marks it as worked out; it is redone when the dark file
+  changes, until that line is deleted. `from-image` writes both versions.
+
+### 20.2 What draws differently by day
+
+- **Bar:** the islands take `bg` instead of `bg_alt`, so they are lighter than the wallpaper
+  as they are at night. **Shadows** (picom) go from 0.55 to 0.32: black weighs far more on a
+  light desktop. **Menus:** Papirus-Light line icons, and secondary text at the alpha that
+  still gives 4.5:1 on a selected row.
+- **Terminal:** alacritty gets its colours 16 to 255 as well (`xterm_palette`): each keeps
+  the contrast with the light paper that it has with the dark `bg`, so prompts and tools that
+  use the 256-colour cube (powerlevel10k) stay readable. A dark theme leaves them alone.
+- **In a terminal that does not wear the theme** (over SSH, an editor's terminal, or a tmux
+  that was started here and is attached from elsewhere) dark text could land on a dark
+  background. Only alacritty itself is sure to match: `ALACRITTY_WINDOW_ID` is set, and
+  `TMUX`, `STY` and `TERM_PROGRAM` are not (`sparklib.own_terminal`). Everywhere else:
+  - **vim** paints the light theme's paper instead of leaving the background to the terminal.
+    The dark theme does that only where the terminal says it is light: vim asks at its start,
+    and the vimrc reads the answer on `TermResponse` (Ubuntu's vim 9.1 has no
+    `TermResponseAll`). Inside tmux vim does not ask. The scheme always sets `background`
+    itself, even to vim's default: otherwise a dark terminal's answer flips it, and vim drops
+    a scheme that disagrees;
+  - **btop** always uses 24-bit colour and cannot tell where it runs, so its light theme
+    always has a `main_bg` (`{{paint_bg}}`); the dark ones leave it empty (see-through), with
+    `theme_background = True` in btop.conf;
+  - **printed text** (`spark-keys --print`, `spark-fetch`) uses the terminal's own 16 colours.
+- **Wallpaper:** the same picture (same seed), drawn as ink on paper instead of light in the
+  dark: `spark-wallpaper-gen.py --light`, cached per version, so later switches are instant.
+- **Lock screen:** a dark clock on a pale disc with a ring of `accent2` ink, over the washed
+  out wallpaper; the finished picture is multiplied with the theme's paper, so nothing on it
+  is whiter than a window.
+
+### 20.3 When it is day: `lib/daylight.py`, `spark-daylight`
+
+- `sun` takes the coordinates of the time zone's city from tzdata's `zone1970.tab` (old zone
+  names through the links in `tzdata.zi`) and works out sunrise and sunset with the sunrise
+  equation: good to a minute or two there, to half an hour or so elsewhere in most zones. No
+  network and no location service. Polar day and night are light and dark throughout.
+- `spark-daylight` is a small daemon, one per session (a lock in `$XDG_RUNTIME_DIR`). It
+  sleeps until the next change, and at most a minute, so a changed clock or time zone, an
+  edited `spark.conf` and a machine that slept through the sunset are noticed too. When the
+  wanted version changes it runs `spark-theme sync`, which is silent and leaves dunst its old
+  colours while a notification is on screen. spark-theme starts it when there is something to
+  do; it ends when APPEARANCE is no longer `auto` and nothing is borrowed from GNOME, or when
+  i3 is gone (it holds an IPC connection, and waits out a restart in place).
+- **A hand switch under auto** is written to `$SPARK_STATE/appearance-hold` with the time of
+  the next change, when the schedule takes over again.
+
+### 20.4 Switching: `spark-theme light|dark|auto|toggle|status|sync`
+
+- `light`, `dark` and `auto` save APPEARANCE; `toggle` saves it too, or holds under `auto`.
+  Then it is `apply`'s path (§6): render, then reload what runs. `$SPARK_STATE/appearance`
+  says what the generated files show now (`light catppuccin 89%`; the last word is the
+  menus' text alpha).
+- `sync` makes the desktop match spark.conf and the clock without a notification, and exits
+  10 when it changed something. spark-session runs `sync --files` before i3 starts, so a
+  login never flashes the wrong version; spark-autostart runs `sync` after an i3 reload.
+- **Apps** are told through gsettings, `org.gnome.desktop.interface color-scheme`: the
+  settings portal passes it on to browsers, Electron and libadwaita apps, while xsettingsd
+  gives GTK 3 apps the light or dark Yaru. GNOME's own value is saved first
+  (`$SPARK_STATE/gnome-color-scheme`) and put back when the session ends: by spark-session,
+  by spark-daylight (a plain i3 login, or an i3 that was killed) and by `uninstall.sh`.
+  After a power cut in the light it stays `prefer-light` until the next Spark i3 session
+  ends; the saved value survives.
+- **Behind the lock** a switch by the clock changes everything but the lock's own picture.
+  The bar it relaunches sees notifications paused, so spark-lock refreshes the bar's bell
+  after it un-pauses them.
+- Two ways in by key: System mode's `d` (`$mod+x`, then `d`) and the palette's "Toggle:
+  Light / dark" and "Appearance: …" rows.
+
+### 20.5 Tests
+
+- lint, section "light and dark": `checks.py terminals` starts real vims in pseudo-terminals
+  that report a dark, a white or no background (also in tmux, as an editor's terminal and as
+  plain SSH) and reads back what they paint; `checks.py daylight` holds the time maths to
+  almanac times in four cities (New York, London, Reykjavik, Sydney), polar day and night,
+  fixed hours (over midnight, over a clock change), the time zone's city, bad values and the
+  life of a hand switch; every theme has a light version without a warning; `spark-theme light`,
+  `toggle`, `auto` and `status` on a copy without a display; light and back leaves all
+  generated files byte for byte as they were; `sync` follows an edited spark.conf and then
+  rests; the palette's and the cheatsheet's rows.
+- scenario: `$mod+x`, `d` switches the running session (the state file, i3, terminal and bar
+  colours, what apps are told, the notification, and the measured brightness of the screen);
+  then with APPEARANCE=auto, DAYLIGHT is moved so that it becomes night, and spark-daylight
+  switches back by itself; then "light" typed in the palette, and Enter, must find the switch;
+  at the end i3 exits and `color-scheme` must be GNOME's again
+  (`shims/gsettings`).
+- Both pin APPEARANCE=dark in the repo copy first, so results do not depend on the hour.

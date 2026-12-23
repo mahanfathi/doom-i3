@@ -14,12 +14,9 @@
 configuration {
     modes:               "drun,run,window";
     show-icons:          true;
-    icon-theme:          "Papirus-Dark";
     terminal:            "alacritty";
     drun-display-format: "{name}";
-    /* title first, then the class and workspace in the secondary tone (72 % keeps them
-     * above 4.5:1); rofi pads each field to its longest value, so they line up */
-    window-format:       "{t}<span alpha='72%'>  ·  {c}  ·  {w}</span>";
+    /* icon-theme and window-format follow the theme: templates/rofi-colors.rasi */
     display-drun:        "apps";
     display-run:         "run";
     display-window:      "windows";

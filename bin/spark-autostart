@@ -22,14 +22,17 @@ usage() {
 usage: spark-autostart [--full | --reapply] [--force]
 
 Run by i3 (exec_always). The first run per i3 instance starts everything in order:
-  monitors → X resources → xsettingsd → input → wallpaper → idle lock (xset, xss-lock) →
+  monitors → theme files (light or dark by now) → X resources → xsettingsd → input →
+  wallpaper → idle lock (xset, xss-lock) →
   picom (spark-compositor start: the vendored v13, else the apt picom; bounded, so a
   compositor that hangs never delays what follows) → dunst → polybar → polkit agent →
   ibus → copyq → dex (XDG autostart) → spark-autotile, spark-hotplug, spark-wsnames
-  (WS_ICONS=on), reload watcher → a one-time welcome notification.
-Later runs (i3 reload or restart) re-apply X resources, xsettingsd, input, idle settings,
-wallpaper and polybar, and restart helpers that are no longer running. The reload
-watcher also restarts xss-lock within a minute if it dies (no idle lock otherwise).
+  (WS_ICONS=on), reload watcher → light or dark for apps, spark-daylight (APPEARANCE=auto)
+  → a one-time welcome notification.
+Later runs (i3 reload or restart) re-render the theme if spark.conf (or the time of day)
+now asks for another, re-apply X resources, xsettingsd, input, idle settings, wallpaper and
+polybar, and restart helpers that are no longer running. The reload watcher also restarts
+xss-lock within a minute if it dies (no idle lock otherwise).
 
   --full          do the full start even if this i3 instance already had one
   --reapply       only re-apply
@@ -171,6 +174,39 @@ step_display() {
   return 0
 }
 
+step_theme_files() {
+  # spark-session has done this before i3 started; a plain-i3 login has not. i3 has read the
+  # old colours by now, so a change needs a reload (no reload watcher yet: nothing loops).
+  [ -x "$BIN/spark-theme" ] || return 0
+  timeout 30 "$BIN/spark-theme" sync --files
+  case $? in
+    0) ;;
+    10) say "theme: now $(spark_theme_id); reloading i3"
+        timeout 10 i3-msg reload >/dev/null 2>&1 || say "i3-msg reload failed" ;;
+    *) say "spark-theme sync failed (see spark.log)" ;;
+  esac
+  return 0
+}
+
+step_theme() {
+  # THEME, APPEARANCE or DAYLIGHT edited in spark.conf takes effect with an i3 reload; also
+  # tells apps light or dark and keeps spark-daylight running while either needs it.
+  [ -x "$BIN/spark-theme" ] || return 0
+  timeout 60 "$BIN/spark-theme" sync
+  case $? in
+    0) ;;
+    10) say "theme: now $(spark_theme_id)"
+        # It reloaded i3, which comes back here through the watcher: leave the rest to that
+        # run. Without a watcher this one carries on.
+        if [ "$MODE" = reapply ] && ! flock -n "$SPARK_RUN/reload-watch.lock" true 2>/dev/null; then
+          say "==== $MODE handed on to the next reload (${SECONDS}s)"
+          exit 0
+        fi ;;
+    *) say "spark-theme sync failed (see spark.log)" ;;
+  esac
+  return 0
+}
+
 step_xrdb() {
   have xrdb || return 0
   local f
@@ -268,6 +304,7 @@ step_dunst() {
   have dunst || return 0
   spark_running dunst && return 0
   local cfg
+  rm -f "$SPARK_RUN/dunst-stale"   # a new dunst shows the current colours
   cfg=$(pick_config dunst/dunstrc)
   if [ -n "$cfg" ]; then
     launch dunst dunst -config "$cfg"
@@ -476,13 +513,13 @@ spark_log "$MODE start"
 if [ "$MODE" = full ]; then
   prune_markers
   rm -f "$SPARK_RUN"/picom-*.crashed   # a new login gives each picom another go
-  for step in env display xrdb xsettingsd input wallpaper idle xss_lock picom dunst polybar \
-              polkit ime copyq dex daemons reload_watch welcome; do
+  for step in env display theme_files xrdb xsettingsd input wallpaper idle xss_lock picom dunst \
+              polybar polkit ime copyq dex daemons reload_watch theme welcome; do
     "step_$step"
   done
   : >"$MARKER"
 else
-  for step in xrdb xsettingsd input idle xss_lock wallpaper picom dunst polybar polkit \
+  for step in theme xrdb xsettingsd input idle xss_lock wallpaper picom dunst polybar polkit \
               ime copyq daemons reload_watch; do
     "step_$step"
   done

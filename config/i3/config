@@ -76,7 +76,7 @@ set $ws10 "10"
 set $mode_resize  RESIZE  h/l narrower/wider · k/j shorter/taller · shift ×5 · esc done
 set $mode_gaps    GAPS  k/j inner +/- · l/h outer +/- · 0 reset · shift+0 none · esc done
 set $mode_open    OPEN  t term · b browser · f files · F file GUI · e editor · m monitor · g gpu · c claude · d dashboard · s settings · a audio · n network · v cava · V vpn · i fetch
-set $mode_system  SYSTEM  l lock · e log out · m main key super/alt · shift+r reboot · shift+s power off · esc cancel
+set $mode_system  SYSTEM  l lock · e log out · d light/dark · m super/alt · shift+r reboot · shift+s power off · esc cancel
 
 
 # ── 2. Look ──────────────────────────────────────────────────────────────────────────
@@ -408,7 +408,7 @@ bindsym $mod+o                   mode "$mode_open"
 # (above System mode, whose description also says "lock": a search finds this one first)
 #: Session | Lock the screen now | i3lock
 bindsym $mod+Shift+x             exec --no-startup-id $bin/spark-lock
-#: Session | System mode: lock / log out / reboot / power off | shutdown restart exit
+#: Session | System mode: lock / log out / light or dark / reboot / power off | shutdown restart exit
 bindsym $mod+x                   mode "$mode_system"
 #: Session | Re-detect monitors | display xrandr screen hotplug
 bindsym $mod+Shift+p             exec --no-startup-id $bin/spark-display auto
@@ -527,6 +527,8 @@ mode "$mode_system" {
     bindsym l                 exec --no-startup-id $bin/spark-lock; mode "default"
     #: System mode | Log out (asks first)
     bindsym e                 exec --no-startup-id $bin/spark-power logout; mode "default"
+    #: System mode | Light / dark: switch the whole desktop (with APPEARANCE=auto until the next sunrise or sunset) | appearance theme day night sun toggle
+    bindsym d                 exec --no-startup-id $bin/spark-theme toggle; mode "default"
     #: System mode | Main key: switch Super ↔ Alt (MOD in spark.conf, applied at once) | modifier mod super alt windows meta toggle
     bindsym m                 exec --no-startup-id $bin/spark-input mod-toggle; mode "default"
     #: System mode | Reboot (asks first) | restart

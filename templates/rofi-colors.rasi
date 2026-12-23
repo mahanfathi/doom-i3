@@ -28,8 +28,8 @@
 
     /* v2 family: selection fill (16 % accent: fg on it stays above 7:1 in every theme) */
     accent-soft:    {{accent.rgba:29}};
-    /* secondary text, 72 % fg: above 4.5:1 on the window and on a selected row */
-    fg-soft:        {{fg.rgba:b8}};
+    /* secondary text, {{soft}} fg: above 4.5:1 on the window and on a selected row */
+    fg-soft:        {{fg_soft}};
     /* every menu window: a faint accent light on the top of the glass (10 %, gone by
      * the middle) */
     bg-sheen:       linear-gradient(to bottom, {{accent.rgba:1a}}, {{accent.rgba:00}}, {{accent.rgba:00}});
@@ -41,4 +41,12 @@
     /* over the image: a faint accent wash at the top (any wallpaper picks up the theme),
      * then shade towards the bottom, so the icon and the tabs read on any picture */
     panel-scrim:    linear-gradient(to bottom, {{accent.rgba:24}}, {{bg_dark.rgba:00}}, {{bg_dark.rgba:73}}, {{bg_dark.rgba:eb}});
+}
+
+/* Two settings follow the theme too (these win over config.rasi, in every menu). */
+configuration {
+    icon-theme:    "{{papirus}}";
+    /* the window list: title first, then the class and workspace in the secondary tone
+     * (above 4.5:1); rofi pads each field to its longest value, so they line up */
+    window-format: "{t}<span alpha='{{soft}}'>  ·  {c}  ·  {w}</span>";
 }

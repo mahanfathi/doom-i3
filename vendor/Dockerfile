@@ -11,6 +11,7 @@
 # 2.13.c.5 dereferenced on 2026-12-22). vendor/build.sh drives this file.
 #
 # picom gets spark-desktop's own patches from vendor/patches on top of the release:
+#   picom-dock-over-shadows.patch  windows' shadows fade out behind the bar, not over it
 #   picom-shadow-spread.patch  a `shadow-spread` option, so the focused window's glow
 #                              wraps its rounded corners as strongly as its edges.
 # A config that sets shadow-spread still runs on an unpatched v13 (picom ignores keys it

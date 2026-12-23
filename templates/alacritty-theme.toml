@@ -2,6 +2,12 @@
 # change the template or themes/{{theme}}.theme, then run `spark-theme render`.
 # alacritty.toml imports this file and live-reloads it when the theme changes.
 
+# Colours 16-255. A light theme redraws the xterm cube between its own colours: prompts and
+# tools that pick from it expect a dark background (pale text, near-black fills). Dark
+# themes keep the standard cube.
+[colors]
+indexed_colors = {{indexed_colors}}
+
 [colors.primary]
 background = "{{bg}}"
 foreground = "{{fg}}"

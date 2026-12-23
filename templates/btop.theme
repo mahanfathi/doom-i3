@@ -2,9 +2,10 @@
 # change the template or themes/{{theme}}.theme, then run `spark-theme render`.
 # btop 1.3 theme; btop.conf selects it with color_theme = "spark".
 
-# Main background (only drawn with theme_background = True; ours is False, so the
-# terminal's own background and translucency show through)
-theme[main_bg]="{{bg}}"
+# Main background. Empty = the terminal's own shows through, translucency included: right for
+# a dark theme. A light one paints its paper, because btop always uses 24-bit colour, and
+# over SSH its dark text would land on whatever background that terminal has.
+theme[main_bg]="{{paint_bg}}"
 
 # Main text, box titles, and the highlighted letters of keyboard shortcuts
 theme[main_fg]="{{fg}}"

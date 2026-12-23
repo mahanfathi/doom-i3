@@ -1132,8 +1132,8 @@ def message(page: str, note: str, col: dict[str, str]) -> str:
     hints += [("ctrl+h/l", "pages"), ("esc", "close")]
     text = " \u00b7 ".join(f"<span foreground='{col['accent2']}'><b>{k}</b></span> {v}" for k, v in hints)
     if note:
-        # 72 % of the text colour: secondary, yet above 4.5:1 (muted is below it on menus)
-        text += f"<span alpha='72%'>{' ' * 6}{sparklib.pango(note)}</span>"
+        # secondary, yet above 4.5:1 (muted is below it on menus)
+        text += f"<span alpha='{sparklib.soft()}'>{' ' * 6}{sparklib.pango(note)}</span>"
     return text
 
 
@@ -1149,9 +1149,9 @@ def rofi_page(page: str) -> str:
 
     key_open = f"<span foreground='{col['accent']}'><b>"
     cat_open = f"<span foreground='{col['muted']}'>"   # header rules
-    # The category column: 72 % of the row's colour reads as secondary and stays above
+    # The category column: part of the row's colour reads as secondary and stays above
     # 4.5:1 even on a selected row (muted text measures 2.8 to 4.0:1 on the menus).
-    soft_open = "<span alpha='72%'>"
+    soft_open = f"<span alpha='{sparklib.soft()}'>"
     lines = [f"\0prompt\x1f{LABELS.get(page, page)}", "\0markup-rows\x1ftrue", "\0no-custom\x1ftrue",
              "\0message\x1f" + oneline(message(page, note, col))]
     headers = []

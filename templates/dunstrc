@@ -74,7 +74,7 @@
     # Theme icons are looked up at 48 px; pictures sent with a notification (screenshots)
     # are shown at up to 64 px. Corners match the card's radius family.
     enable_recursive_icon_lookup = true
-    icon_theme = "Papirus-Dark, Yaru"
+    icon_theme = "{{papirus}}, Yaru"
     icon_position = left
     min_icon_size = 48
     max_icon_size = 64

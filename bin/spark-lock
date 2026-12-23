@@ -86,20 +86,23 @@ geometry() {  # → ROOT_W ROOT_H MONS SF; false when the screen size cannot be 
 hex() { local v="T_$1"; v="${!v:-#000000}"; printf '%s' "${v#\#}"; }   # theme key → rrggbb
 
 colour_math() {  # colour_math MODE A B C T: mix → (1−T)·A + T·B; readable → A moved toward B
-                 # until its contrast on C reaches T (muted text that still meets §17.1)
+                 # until its contrast on C reaches T (muted text that still meets §17.1);
+                 # light → 1 if A is a light colour, else 0
   awk -v mode="$1" -v a="$(hex "$2")" -v b="$(hex "$3")" -v c="$(hex "$4")" -v t="$5" '
     function ch(s, i) { return index("0123456789abcdef", substr(tolower(s), i, 1)) - 1 }
     function byte(s, i) { return ch(s, i) * 16 + ch(s, i + 1) }
     function lin(v) { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ^ 2.4 }
     function lum(r, g, b) { return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b) }
     function at(k, i) { return byte(a, i) + (byte(b, i) - byte(a, i)) * k }
+    function ratio(x, y) { return x > y ? (x + 0.05) / (y + 0.05) : (y + 0.05) / (x + 0.05) }
     BEGIN {
       k = t
+      if (mode == "light") { print (lum(byte(a, 1), byte(a, 3), byte(a, 5)) > 0.18); exit }
       if (mode == "readable") {
         lb = lum(byte(c, 1), byte(c, 3), byte(c, 5))
         if (lb < 0.02) lb = 0.02         # the disc under the text is never darker than this
         for (k = 0; k < 1; k += 0.05)
-          if ((lum(at(k, 1), at(k, 3), at(k, 5)) + 0.05) / (lb + 0.05) >= t) break
+          if (ratio(lum(at(k, 1), at(k, 3), at(k, 5)), lb) >= t) break
         if (k > 1) k = 1
       }
       printf "%02x%02x%02x", at(k, 1) + 0.5, at(k, 3) + 0.5, at(k, 5) + 0.5
@@ -114,17 +117,24 @@ colour_math() {  # colour_math MODE A B C T: mix → (1−T)·A + T·B; readable
 # square around the ring: an accent2 corona, then a dark disc over it, so the light only
 # spills outward and the clock always sits on a dark ground. Written as raw RGB (both
 # lockers read it with --raw: no PNG encode or decode). About 0.2 s at 3440x1440.
+# In a light theme all of it runs the other way: the picture ends up pale, the corona is a
+# ring of accent2 ink and the disc is lifted towards white under a dark clock. Then the
+# whole picture is printed on the theme's paper (white becomes bg), so nothing glares.
 IMG="" IMG_ARGS=() IM=()   # the image, the locker arguments that show it, convert's argv
 ECLIPSE=0                  # 1: draw the corona and disc (only under i3lock-color's ring)
+LIGHT=0                    # 1: a light theme (set by lock)
 RING_R=264                 # ring radius in px for a 1440-px screen; set by color_args
 
 vignette() {  # vignette W H → a mask: 1 in the middle, ~0.7 at the edges, ~0.45 in the corners
+  local depth=0.55
+  [ "$LIGHT" = 1 ] && depth=0.12          # paper only needs a hint of it
   IM+=(\( -size 362x362 radial-gradient:white-black -gravity center -crop 256x256+0+0 +repage
-          +gravity -negate -evaluate pow 2 -evaluate multiply 0.55 -negate -resize "${1}x${2}!" \))
+          +gravity -negate -evaluate pow 2 -evaluate multiply "$depth" -negate -resize "${1}x${2}!" \))
 }
 
 eclipse() {  # eclipse W H → draw the corona and the disc on the current W×H monitor image
-  local w="$1" h="$2" rp s q c r off
+  local w="$1" h="$2" rp s q c r off none=black glow=screen around=white disc='gray(30%)' under=multiply
+  if [ "$LIGHT" = 1 ]; then none=white glow=multiply around=black disc='gray(72%)' under=screen; fi
   rp=$((RING_R * SF / 100))                 # the ring's radius on screen
   s=$((rp * 44 / 10 / 8 * 8))               # a square around it, a multiple of 8
   q=$((s / 8)) c=$((s / 16)) r=$((rp / 8))  # the same at 1/8: size, centre, radius
@@ -138,12 +148,13 @@ eclipse() {  # eclipse W H → draw the corona and the disc on the current W×H 
        -compose multiply -composite                # the halo only shines outward
        \( -size "${q}x${q}" xc:black -fill none -stroke white -strokewidth 2
           -draw "circle $c,$c $((c + r)),$c" -blur 0x1.5 -auto-level -evaluate multiply 0.38 \)
-       -compose plus -composite +level-colors "black,#$(hex accent2)" -resize "${s}x${s}!" \)
-    -geometry "$off" -compose screen -composite
-    # the disc over it: everything under the clock, corona included, sinks to 30 %
-    \( -size "${q}x${q}" xc:white -fill 'gray(30%)' -draw "circle $c,$c $((c + r)),$c"
+       -compose plus -composite +level-colors "$none,#$(hex accent2)" -resize "${s}x${s}!" \)
+    -geometry "$off" -compose "$glow" -composite
+    # the disc over it: everything under the clock, corona included, sinks to 30 % (or, in
+    # a light theme, rises 72 % of the way to white)
+    \( -size "${q}x${q}" "xc:$around" -fill "$disc" -draw "circle $c,$c $((c + r)),$c"
        -blur "0x$((r * 6 / 100 + 1))" -resize "${s}x${s}!" \)
-    -geometry "$off" -compose multiply -composite
+    -geometry "$off" -compose "$under" -composite
   )
 }
 
@@ -158,6 +169,7 @@ build_image() {  # build_image STYLE OUT → OUT as raw RGB of the root size; 0 
   fi
   [ "$style" = pixel ] && div=20
   grade=(-modulate "100,150" +level-colors "#$(hex bg_dark),#$(colour_math mix bg_dark fg bg_dark 0.30)")
+  [ "$LIGHT" = 1 ] && grade=(-modulate "100,150" +level-colors "#$(colour_math mix bg_dark fg bg_dark 0.35),#ffffff")
   IM=(convert -respect-parentheses)
   if [ -n "$src" ]; then IM+=("$src"); else IM+=(bmp:-); fi
   IM+=(-write mpr:src +delete -size "${ROOT_W}x${ROOT_H}" "xc:#$(hex bg_dark)")
@@ -173,7 +185,7 @@ build_image() {  # build_image STYLE OUT → OUT as raw RGB of the root size; 0 
         IM+=(\( mpr:src -crop "${w}x${h}+${x}+${y}" +repage -scale "${lw}x${lh}!" "${grade[@]}")
         vignette "$lw" "$lh"
         IM+=(-compose multiply -composite -scale "${w}x${h}!") ;;
-      wallpaper)   # lock.png is darkened and blurred already: fill the monitor, keep its detail
+      wallpaper)   # lock.png is darkened (or washed out) and blurred already: fill the monitor
         IM+=(\( mpr:src -resize "${w}x${h}^" -gravity center -extent "${w}x${h}" +gravity)
         vignette "$w" "$h"
         IM+=(-compose multiply -composite) ;;
@@ -181,6 +193,7 @@ build_image() {  # build_image STYLE OUT → OUT as raw RGB of the root size; 0 
     [ "$ECLIPSE" = 1 ] && eclipse "$w" "$h"
     IM+=(\) -geometry "+${x}+${y}" -compose over -composite)
   done
+  [ "$LIGHT" = 1 ] && IM+=(+level-colors "#000000,#$(hex bg)")
   # ordered dither to 8 bits: no banding in the dark gradients (~5 ms)
   IM+=(-ordered-dither "o4x4,256" -depth 8 "rgb:$out")
   # timeout: a wedged screenshot or convert must never hold up the lock
@@ -307,9 +320,13 @@ lock() {
   spark_theme_load "$THEME" 2>/dev/null || spark_theme_load midnight 2>/dev/null || true
   color="$(hex bg_dark)"
   [ "$color" = 000000 ] && color=16161e
+  LIGHT=$(colour_math light bg bg bg 0)
 
   restore() {
-    [ "$paused" = false ] && timeout 2 dunstctl set-paused false >/dev/null 2>&1
+    if [ "$paused" = false ]; then
+      timeout 2 dunstctl set-paused false >/dev/null 2>&1
+      spark_polybar_hook dnd   # a bar started behind the lock (light or dark by itself) saw it paused
+    fi
     [ -n "$IMG" ] && rm -f "$IMG"
     return 0
   }

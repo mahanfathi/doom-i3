@@ -23,6 +23,10 @@ usage: test/checks.py COMMAND [ARGS...]
   theme-keys FILE...              each theme defines every key of DESIGN.md sections 6 and
                                   17.4 (colours as #rrggbb; wallpaper, if set, absolute)
   conf-agree REPO                 lib/spark.sh and lib/sparklib.py read spark.conf alike
+  daylight REPO                   lib/daylight.py (APPEARANCE=auto): sunrise and sunset
+                                  against almanac times, fixed hours, a hand switch
+  terminals REPO                  text stays readable in terminals that do not wear the
+                                  theme: real vims, btop's background, printed colours
 
 Problems are printed one per line ("note:" lines are informational). Exit status: 0 no
 problems, 1 problems found, 2 usage error.
@@ -31,15 +35,25 @@ problems, 1 problems found, 2 usage error.
 from __future__ import annotations
 
 import ast
+import calendar
+import fcntl
 import glob
 import gzip
+import importlib.machinery
 import importlib.util
 import os
+import pty
 import py_compile
 import re
+import select
+import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # --------------------------------------------------------------------------- python files
@@ -721,6 +735,213 @@ def cmd_conf_agree(repo: str) -> list[str]:
             for k in keys if in_bash.get(k) != in_py.get(k)]
 
 
+# --------------------------------------------------------------------------- daylight
+
+def cmd_daylight(repo: str) -> list[str]:
+    """lib/daylight.py decides when APPEARANCE=auto is light: known sunrises and sunsets,
+    places without either, fixed hours (over midnight, over a clock change), what DAYLIGHT=sun
+    makes of the time zone, values that are none of these, and how long a hand switch holds."""
+    problems: list[str] = []
+
+    def expect(what: str, got: object, want: object) -> None:
+        if got != want:
+            problems.append(f"{what}: got {got!r}, expected {want!r}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # New York's clock, written out: it needs no zone files. State goes to a scratch dir.
+        os.environ.update(TZ="EST5EDT,M3.2.0,M11.1.0", XDG_STATE_HOME=tmp, XDG_RUNTIME_DIR=tmp)
+        time.tzset()
+        sparklib = _sparklib(repo)
+        import daylight  # noqa: E402  (needs sparklib's path)
+
+        def at(text: str) -> float:                      # local time -> epoch
+            return time.mktime(time.strptime(text, "%Y-%m-%d %H:%M"))
+
+        def utc(text: str) -> float:
+            return calendar.timegm(time.strptime(text, "%Y-%m-%d %H:%M"))
+
+        # Almanac times in UTC. Three minutes of slack: they are rounded, and the exact spot
+        # in a city moves them by one.
+        for where, place, rise, sets in (
+                ("New York, December", "40.71,-74.01", "2026-12-23 12:18", "2026-12-23 21:32"),
+                ("London, June", "51.51,-0.13", "2026-06-21 03:43", "2026-06-21 20:21"),
+                ("Reykjavik, December", "64.15,-21.94", "2026-12-21 11:22", "2026-12-21 15:30"),
+                ("Sydney, December", "-33.87,151.21", "2026-12-21 18:41", "2026-12-22 09:05")):
+            for what, when, before in (("sunrise", utc(rise), False), ("sunset", utc(sets), True)):
+                change = daylight.next_change(when - 1800, place)
+                if change is None or abs(change - when) > 180:
+                    problems.append(f"{where}: {what} is {(change or 0) - when:+.0f} s off")
+                expect(f"{where}, 10 min before {what}: light", daylight.is_light(when - 600, place), before)
+                expect(f"{where}, 10 min after {what}: light", daylight.is_light(when + 600, place), not before)
+        for where, when, light in (("in June", "2026-06-21 00:00", True), ("in December", "2026-12-21 12:00", False)):
+            expect(f"Tromso {where}: light", daylight.is_light(utc(when), "69.65,18.96"), light)
+            expect(f"Tromso {where}: next change", daylight.next_change(utc(when), "69.65,18.96"), None)
+
+        office, night = "07:00-19:00", "22:00-06:00"
+        for value, when, light in ((office, "06:59", False), (office, "07:00", True), (office, "18:59", True),
+                                   (office, "19:00", False), (night, "23:00", True), (night, "05:59", True),
+                                   (night, "06:00", False), (night, "12:00", False)):
+            expect(f"{value} at {when}: light", daylight.is_light(at(f"2026-12-23 {when}"), value), light)
+        expect("22:00-06:00 at noon: next change", daylight.next_change(at("2026-12-23 12:00"), night),
+               at("2026-12-23 22:00"))
+        late = at("2026-03-07 20:00")                    # the night the clocks go forward
+        expect("07:00-19:00 over a clock change: hours of dark",
+               ((daylight.next_change(late, office) or 0) - late) / 3600, 10.0)
+
+        default = ("hours", ((7, 0), (19, 0)))
+        for bad in ("purple", "7-19", "25:00-26:00", "07:00-07:00", "95.0,10.0"):
+            expect(f"DAYLIGHT={bad}", daylight.rule(bad), default)
+        if (daylight.ZONEINFO / "zone1970.tab").is_file():
+            os.environ["TZ"] = "America/New_York"
+            for what, spot in (("DAYLIGHT=sun in America/New_York", daylight.rule("sun")[1]),
+                               ("US/Eastern, an old name for it", daylight.place("US/Eastern"))):
+                expect(f"{what}: New York's place", [round(v, 1) for v in spot or ()], [40.7, -74.0])
+            os.environ["TZ"] = "Etc/UTC"
+            expect("DAYLIGHT=sun in a zone without a city", daylight.rule("sun"), default)
+            os.environ["TZ"] = "EST5EDT,M3.2.0,M11.1.0"
+        else:
+            print("note: no zone1970.tab here, so DAYLIGHT=sun was not checked")
+
+        # a hand switch under auto lasts until the next change, then the schedule decides again
+        conf = {**sparklib.DEFAULTS, "APPEARANCE": "auto", "DAYLIGHT": office}
+        sparklib.load_conf = lambda: dict(conf)
+        for which, when, steps in (
+                ("dark", "2026-12-23 12:00", (("2026-12-23 12:01", "dark"), ("2026-12-23 18:59", "dark"),
+                                              ("2026-12-23 19:01", "dark"), ("2026-12-24 07:01", "light"))),
+                ("light", "2026-12-23 22:00", (("2026-12-24 06:59", "light"), ("2026-12-24 07:01", "light"),
+                                               ("2026-12-24 19:01", "dark"))),
+                ("light", "2026-12-23 12:00", (("2026-12-23 19:01", "dark"),))):    # what it shows anyway
+            daylight.hold(which, at(when))
+            for later, want in steps:
+                expect(f"{which} by hand at {when[-5:]}, at {later}", daylight.wanted(conf, at(later)), want)
+        daylight.hold("dark", at("2026-12-23 12:00"))
+        expect("a hold from the future (the clock was set back)", daylight.held(at("2026-12-18 12:00")), None)
+        daylight.hold(None)
+        expect("no hold", daylight.wanted(conf, at("2026-12-23 12:00")), "light")
+        for value in ("light", "dark"):
+            expect(f"APPEARANCE={value} at night", daylight.wanted({**conf, "APPEARANCE": value}, late), value)
+    return problems
+
+
+# --------------------------------------------------------------------------- terminals
+
+def _vim_in_terminal(vimrc: str, env: dict[str, str], says: str | None, out: str, tmux: str) -> str:
+    """Start vim in a pseudo-terminal whose background is SAYS (rgb:…, None: it does not
+    answer), inside a tmux of its own on socket TMUX if that is set. Returns what Normal
+    paints and the options that go with it: "#e5e2de light spark", "- dark spark"."""
+    vim = ["vim", "-i", "NONE", "-n", "-R", "-u", vimrc]
+    argv = ["tmux", "-S", tmux, "-f", "/dev/null", "new-session", " ".join(vim)] if tmux else vim
+    pid, fd = pty.fork()
+    if pid == 0:
+        gone = ("DISPLAY", "TMUX", "STY", "TERM_PROGRAM", "ALACRITTY_WINDOW_ID", "COLORTERM", "COLORFGBG")
+        keep = {k: v for k, v in os.environ.items() if k not in gone}
+        os.execvpe(argv[0], argv, {**keep, "TERM": "xterm-256color", **env})
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+    ask = ("\x1b:call writefile([matchstr(execute('hi Normal'), 'guibg=\\zs\\S\\+').' '.&background.' '"
+           f".get(g:, 'colors_name', 'none')], '{out}')\r")
+    start = asked = time.time()
+    try:
+        while time.time() - start < 12:
+            if select.select([fd], [], [], 0.05)[0]:
+                got = os.read(fd, 65536)
+                if b"\x1b]11;?" in got and says:
+                    os.write(fd, f"\x1b]11;{says}\x1b\\".encode())
+                if b"\x1b[>c" in got or b"\x1b[>0c" in got:   # the version, which vim asks last
+                    os.write(fd, b"\x1b[>41;354;0c")
+                    asked = time.time()
+            if os.path.exists(out) and os.path.getsize(out):
+                break
+            if time.time() - asked > 1.5:      # settled: ask vim (again, if it was not ready)
+                os.write(fd, ask.encode())
+                asked = time.time()
+    except OSError:                            # vim is gone
+        pass
+    finally:
+        if tmux:
+            subprocess.run(["tmux", "-S", tmux, "kill-server"], capture_output=True)
+        else:
+            os.kill(pid, signal.SIGKILL)
+        os.close(fd)
+        os.waitpid(pid, 0)
+    words = Path(out).read_text().split() if os.path.exists(out) else ["no answer from vim"]
+    return " ".join(["-", *words] if len(words) == 2 else words)
+
+
+def cmd_terminals(repo: str) -> list[str]:
+    """Text must stay readable where the terminal does not wear the theme (SSH, tmux attached
+    from elsewhere, an editor's terminal): real vims in terminals that report a dark, a light
+    or no background, btop's theme, and which programs may print 24-bit colour."""
+    problems: list[str] = []
+    os.environ.pop("DISPLAY", None)
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ.update(XDG_STATE_HOME=tmp, XDG_RUNTIME_DIR=tmp)
+        sparklib = _sparklib(repo)
+        loader = importlib.machinery.SourceFileLoader("spark_theme", f"{repo}/bin/spark-theme")
+        engine = importlib.util.module_from_spec(importlib.util.spec_from_loader("spark_theme", loader))
+        loader.exec_module(engine)
+        paper, vimrc = {}, {}
+        for name in sparklib.theme_names():
+            for which in ("dark", "light"):
+                theme_id, root = sparklib.theme_id(name, which), Path(tmp, f"{name}-{which}")
+                engine.render(theme_id, root)
+                bg = sparklib.read_theme(theme_id)["bg"].lower()
+                main = re.search(r'^theme\[main_bg\]="(.*)"', (root / "config/btop/themes/spark.theme").read_text(), re.M)
+                want = bg if which == "light" else ""
+                if main is None or main[1].lower() != want:
+                    problems.append(f"btop in {theme_id}: main_bg is {main and main[1]!r}, expected {want!r}")
+                paper[which] = bg
+                vimrc[which] = str(root / "config/vim/vimrc")
+        if not re.search(r"^theme_background = True$", Path(repo, "config/btop/btop.conf").read_text(), re.M):
+            problems.append("config/btop/btop.conf: theme_background must be True, or btop ignores main_bg")
+
+        # vim, in the last theme rendered
+        for path in vimrc.values():
+            Path(path).write_text(Path(repo, "config/vim/vimrc").read_text())
+        true, own = {"COLORTERM": "truecolor"}, {"COLORTERM": "truecolor", "ALACRITTY_WINDOW_ID": "1"}
+        night, white = "rgb:1010/1010/1010", "rgb:ffff/ffff/ffff"
+        as_rgb = {w: "rgb:" + "/".join(c[i:i + 2] * 2 for i in (1, 3, 5)) for w, c in paper.items()}
+        light, dark, clear = f"{paper['light']} light spark", f"{paper['dark']} dark spark", "- {} spark"
+        cases = [   # theme, terminal, environment, tmux, what vim must show
+            ("light", "the desktop's alacritty", own, as_rgb["light"], False, clear.format("light")),
+            ("light", "a dark terminal", true, night, False, light),
+            ("light", "a dark terminal of the theme's own dark", true, as_rgb["dark"], False, light),
+            ("light", "a white terminal", true, white, False, light),
+            ("light", "a terminal that does not say", true, None, False, light),
+            ("light", "an editor started from alacritty", {**own, "TERM_PROGRAM": "vscode"}, night, False, light),
+            ("light", "tmux in a dark terminal", own, night, True, light),
+            ("dark", "the desktop's alacritty", own, as_rgb["dark"], False, clear.format("dark")),
+            ("dark", "a dark terminal", true, night, False, clear.format("dark")),
+            ("dark", "a white terminal", true, white, False, dark),
+            ("dark", "a terminal that does not say", true, None, False, clear.format("dark")),
+            ("dark", "a terminal that still tells alacritty's day colour", true, as_rgb["light"], False, clear.format("dark")),
+            ("light", "plain SSH (16 colours)", {}, night, False, clear.format("dark")),
+        ]
+
+        def run(job: tuple[int, tuple]) -> str:
+            n, (which, _, env, says, tmux, _) = job
+            return _vim_in_terminal(vimrc[which], env, says, f"{tmp}/vim{n}", f"{tmp}/tmux{n}" if tmux else "")
+
+        with ThreadPoolExecutor(5) as pool:
+            for (which, where, *_, want), got in zip(cases, pool.map(run, enumerate(cases))):
+                if where.startswith("plain SSH"):   # the terminal's own colours: guibg is not used there
+                    got = re.sub(r"^\S+", "-", got)
+                if got != want:
+                    problems.append(f"vim, {which} theme in {where}: {got!r}, expected {want!r}")
+
+        # printed text (spark-keys --print, spark-fetch)
+        for which, env, want in (("dark", true, "true"), ("dark", {}, "16"), ("light", own, "true"),
+                                 ("light", true, "16"), ("light", {**own, "TMUX": "x"}, "16"),
+                                 ("light", {**own, "TERM_PROGRAM": "vscode"}, "16"), ("light", {**own, "NO_COLOR": "1"}, "none")):
+            sparklib.SHOWN.parent.mkdir(parents=True, exist_ok=True)
+            sparklib.SHOWN.write_text(f"{which} midnight 72%\n")
+            for key in ("COLORTERM", "ALACRITTY_WINDOW_ID", "TMUX", "STY", "TERM_PROGRAM", "NO_COLOR"):
+                os.environ.pop(key, None)
+            os.environ.update(TERM="xterm-256color", **env)
+            if (got := sparklib.colour_mode()) != want:
+                problems.append(f"colour_mode with {env} in the {which} theme: {got!r}, expected {want!r}")
+    return problems
+
+
 # --------------------------------------------------------------------------- main
 
 COMMANDS = {
@@ -736,6 +957,8 @@ COMMANDS = {
     "mod-keys": (1, lambda a: cmd_mod_keys(a[0])),
     "theme-keys": (1, lambda a: cmd_theme_keys(a)),
     "conf-agree": (1, lambda a: cmd_conf_agree(a[0])),
+    "daylight": (1, lambda a: cmd_daylight(a[0])),
+    "terminals": (1, lambda a: cmd_terminals(a[0])),
 }
 
 

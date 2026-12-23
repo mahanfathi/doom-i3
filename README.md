@@ -8,10 +8,11 @@ working exactly as before. (Inside, it calls itself spark-desktop: the scripts a
 
 ![Spark i3 on the 3440x1440 ultrawide in the midnight theme: spark-fetch over the cava visualizer, vim with the themed colorscheme inside tmux, and btop, under the floating bar islands](docs/media/hero-midnight.png)
 
-[![30 seconds of the desktop in motion: terminals opening and tiling, the launcher, a notification, the dropdown terminal, live theme switches, the wallpaper picker and the lock screen](docs/media/demo-preview.webp)](docs/media/demo.mp4)
+[![37 seconds of the desktop in motion: terminals opening and tiling, the launcher, a notification, the dropdown terminal, live theme switches, the switch to light mode, the wallpaper picker and the lock screen](docs/media/demo-preview.webp)](docs/media/demo.mp4)
 
-*30 seconds in motion: windows tiling, the launcher, the dropdown terminal, live theme
-switches and the lock screen. Click it for the full-quality [MP4](docs/media/demo.mp4).*
+*37 seconds in motion: windows tiling, the launcher, the dropdown terminal, live theme
+switches, light mode and the lock screen. Click it for the full-quality
+[MP4](docs/media/demo.mp4).*
 
 - **vim all the way down.** `h j k l` move focus, add `Shift` to move the window and
   `Ctrl` to resize it. Modes work like vim's (`Esc` or `Ctrl+[` leaves), marks work
@@ -21,9 +22,10 @@ switches and the lock screen. Click it for the full-quality [MP4](docs/media/dem
 - **Discoverable.** `Super+/` opens a searchable cheatsheet that is parsed live from
   your i3 config, `~/.tmux.conf` and zsh, so it never goes stale. The command palette
   reaches every action, and the bar shows a mode's keys while you are in it.
-- **One palette, four themes.** i3, the bar, menus, notifications, the terminal, the PDF
-  viewer, btop, cava, the lock screen and a generated wallpaper all change together, live.
-  Or make a theme from any picture.
+- **One palette, four themes, each light and dark.** i3, the bar, menus, notifications, the
+  terminal, the PDF viewer, btop, cava, the lock screen and a generated wallpaper all change
+  together, live. `Super+X`, then `D` flips between light and dark, or the desktop follows
+  the sun by itself ([Light and dark](#light-and-dark)). Or make a theme from any picture.
 - **Made to be looked at.** Floating translucent bar islands with app icons on the
   workspaces, a soft accent glow around the focused window, short animations, a luminous
   wallpaper per theme, an image-panel launcher and a lock screen clock in a glowing ring
@@ -44,6 +46,10 @@ gruvbox.
 
 ![The work layout (spark-fetch, cava, vim in tmux, btop) in the four themes, side by side](docs/media/themes.png)
 
+And by day: every theme has a light version, on off-white paper that is easy on the eyes.
+
+![The same work layout in the four light themes, side by side](docs/media/themes-light.png)
+
 One family of menus: the launcher, the searchable cheatsheet, the command palette, the
 power menu, the theme and wallpaper pickers, notifications with the volume card, and the
 lock screen.
@@ -61,8 +67,8 @@ Each theme draws its own wallpaper. Here each one sits behind the system-info ca
 ![The system-info card over the four generated wallpapers: aurora, contours, nebula and dunes](docs/media/wallpapers.png)
 
 Every picture here comes from the test harness: a real session on Xvfb, rendered in
-software. On the GPU, the translucent windows are also frosted (the dropdown picture
-simulates that blur) and the motion is smoother.
+software. The menus and the video leave out the frosted blur behind translucent windows,
+and on a real GPU the motion is smoother.
 
 ## Contents
 
@@ -189,17 +195,17 @@ changed `packages.txt` or `system/`, the summary of `install.sh` tells you to re
 | `` Super+` `` | A dropdown terminal that hides and comes back |
 | `Super+Shift+W` | Pick a wallpaper from previews of every style |
 | `Super+O`, then `I` | System info (spark-fetch) in a small floating card |
-| `Super+X` | System mode: `L` lock, `E` log out, `M` main key (Super ↔ Alt), `Shift+R` reboot, `Shift+S` power off |
+| `Super+X` | System mode: `L` lock, `E` log out, `D` [light or dark](#light-and-dark), `M` main key (Super ↔ Alt), `Shift+R` reboot, `Shift+S` power off |
 | `Esc` | Leaves any mode, as in vim (`Ctrl+[` and `Enter` work too) |
 
 ## The v2 look
 
 The desktop's second pass is about looks, without giving up calm or speed:
 
-- **Bar islands.** The bar is a row of rounded, translucent islands floating 16 px below
-  the top edge, in line with the windows: launcher and workspaces, the window title, the
-  clock in the middle, the status on the right. Each workspace pill shows its apps as icons
-  (`3 󰈹 󰆍`). Without a compositor it falls back to one solid strip.
+- **Bar islands.** The bar is a row of rounded, translucent islands on the bare wallpaper,
+  16 px below the top edge and in line with the windows: launcher and workspaces, the window
+  title, the clock in the middle, the status on the right. Each workspace pill shows its
+  apps as icons (`3 󰈹 󰆍`). Without a compositor it falls back to one solid strip.
 - **Windows.** Square corners, large soft shadows and a faint accent glow around the
   focused window that stays strong round its corners. With the
   [vendored picom v13](#vendored-builds), windows open with a short scale and fade, tiles
@@ -239,8 +245,9 @@ The desktop's second pass is about looks, without giving up calm or speed:
 spark-theme from-image ~/Pictures/fuji.jpg --name 'Fuji Dusk' --apply
 ```
 
-This builds a dark theme from the picture's colours, with every contrast rule checked, into
-`themes/fuji-dusk.theme`, with the picture as its wallpaper. Re-run it to regenerate; it
+This builds a theme from the picture's colours, with every contrast rule checked, into
+`themes/fuji-dusk.theme` (dark) and `themes/fuji-dusk-light.theme`, with the picture as its
+wallpaper. Re-run it to regenerate; it
 never overwrites the four built-in themes. In the palette, "Theme: From a picture…" lists
 your recent pictures (or type a path), and `spark-theme` alone opens a picker with a preview
 card per theme. GTK apps under i3 follow the theme's Yaru accent (`gtk_theme` and
@@ -271,9 +278,11 @@ picom v13 (apt has 10.2) and i3lock-color 2.13 (apt has the plain i3lock).
 `vendor/build.sh` builds both in Docker from pinned release commits (`vendor/Dockerfile`)
 into `vendor/bin/`; no sudo, and nothing is installed on the host. Their runtime libraries
 are in `packages.txt`, so they run once `./setup-system.sh` has installed the packages.
-picom gets one small patch of ours on top (`vendor/patches/picom-shadow-spread.patch`): a
-`shadow-spread` option that grows a window's shape before its shadow is blurred, so the
-focused window's glow stays strong around the corners instead of fading out there.
+picom gets two small patches of ours on top (`vendor/patches/`): a `shadow-spread` option
+that grows a window's shape before its shadow is blurred, so the focused window's glow stays
+strong around the corners, and the bar is drawn over the windows' shadows, so they fade out
+behind its items and nothing marks the bar's edge. After a rebuild, `spark-compositor reload`
+switches the running desktop to the new picom.
 
 Until then, or whenever they cannot run, spark-compositor uses the apt picom and spark-lock
 the apt i3lock: the calm v1 look, without animations or the clock. Nothing else changes, and
@@ -460,7 +469,7 @@ the notification history, and is quiet in do-not-disturb.
 | Key | Action |
 |---|---|
 | `Super+O` | Open mode: launch an app with one key |
-| `Super+X` | System mode: lock, log out, main key, reboot, power off |
+| `Super+X` | System mode: lock, log out, light or dark, main key, reboot, power off |
 | `Super+Shift+X` | Lock the screen now |
 | `Super+Shift+P` | Re-detect monitors |
 | `Super+Shift+C` | Reload the i3 config |
@@ -514,6 +523,7 @@ to the current workspace.
 |---|---|
 | `L` | Lock the screen |
 | `E` | Log out (asks first) |
+| `D` | Light or dark: switch the whole desktop ([Light and dark](#light-and-dark)) |
 | `M` | Main key: switch between Super and Alt ([Prefer Alt?](#keymap)) |
 | `Shift+R` | Reboot (asks first) |
 | `Shift+S` | Power off (asks first) |
@@ -566,6 +576,8 @@ no typos), `Enter` runs, and `Super+;` again or `Esc` closes. It holds:
   picture, also "Theme: Match the wallpaper picture");
 - the wallpaper: pick a style from previews, the next style, the theme's own style, a new
   layout;
+- light and dark: a toggle, and "Appearance: Light", "Dark" or "Auto (light by day, dark at
+  night)";
 - toggles: compositor, animations, Caps Lock as Esc/Ctrl, the main key (Super ↔ Alt), ultrawide centring,
   do-not-disturb, the bar, workspace icons, zen mode, reset gaps;
 - the lock screen's background ("Lock screen: Wallpaper ✓", "Blurred desktop",
@@ -691,6 +703,8 @@ and update the file for you.
 | Key | Default | Meaning |
 |---|---|---|
 | `THEME` | `midnight` | `midnight`, `spark`, `catppuccin`, `gruvbox`, or any file in `themes/` |
+| `APPEARANCE` | `dark` | `dark`, `light`, or `auto`: light by day, dark at night ([Light and dark](#light-and-dark)). `Super+X` then `D`, the palette and `spark-theme light\|dark\|auto` switch it at once; edited by hand, it applies at the next i3 reload. Anything else means `dark`, with a line in `spark.log` |
+| `DAYLIGHT` | `sun` | When `auto` is light: `sun` (sunrise to sunset at your time zone's city), your own `LAT,LON`, or fixed hours like `07:30-19:00` |
 | `WALLPAPER` | `auto` | `auto` renders one from the theme; or an absolute path to an image |
 | `WALLPAPER_STYLE` | `theme` | `theme` = the theme's own style (or picture); or `aurora`, `dunes`, `waves`, `nebula`, `contours` |
 | `COMPOSITOR` | `on` | picom: shadows, glow, blur, fades (`off` to disable) |
@@ -718,19 +732,19 @@ the layout by itself. For anything else, set `DISPLAY_CMD`.
 
 ## Themes
 
-| Theme | Look |
-|---|---|
-| `midnight` (default) | Tokyo Night with a purple accent; matches the "Midnight Powerline" zsh prompt. Wallpaper: aurora |
-| `spark` | Graphite with NVIDIA green; matches the Yaru-nvidia-dark GTK theme. Wallpaper: contours |
-| `catppuccin` | Catppuccin Mocha, mauve accent. Wallpaper: nebula |
-| `gruvbox` | Gruvbox dark, yellow accent. Wallpaper: dunes |
+| Theme | Look | [In the light](#light-and-dark) |
+|---|---|---|
+| `midnight` (default) | Tokyo Night with a purple accent; matches the "Midnight Powerline" zsh prompt. Wallpaper: aurora | Midnight Light: cool grey paper, violet accent |
+| `spark` | Graphite with NVIDIA green; matches the Yaru-nvidia-dark GTK theme. Wallpaper: contours | Spark Light: green-grey paper, deep green accent |
+| `catppuccin` | Catppuccin Mocha, mauve accent. Wallpaper: nebula | Catppuccin Latte on eggshell |
+| `gruvbox` | Gruvbox dark, yellow accent. Wallpaper: dunes | Gruvbox Light (soft), rust accent |
 
 Switch from the palette (`Theme: ...`), with the picker (`spark-theme`: a preview card
 per theme; `Ctrl+H/J/K/L`, the arrows or `Tab` move, typing filters, `Enter` applies), or
 from any terminal with `spark-theme apply gruvbox`. That re-renders the colour files and
 reloads i3, the bar, notifications, X resources, GTK settings (xsettingsd), picom, a running
-cava, a running tmux and the wallpaper. Alacritty and running vims pick the change up by
-themselves; btop and zathura on their next start. To make a theme from a picture, see [A
+cava, running zathuras, a running tmux and the wallpaper. Alacritty and running vims pick
+the change up by themselves; btop on its next start. To make a theme from a picture, see [A
 theme from a picture](#a-theme-from-a-picture).
 
 Notifications restart with the new colours: do-not-disturb stays as it was, but the
@@ -744,6 +758,43 @@ is refused before anything is written.
 Under i3, GTK apps follow the theme's Yaru accent (`gtk_theme` and `icon_theme`: purple for
 midnight and catppuccin, bark for gruvbox, GNOME's own Yaru-nvidia for spark).
 `spark-theme check --verbose` lists every theme's contrast ratios.
+
+### Light and dark
+
+Every theme has a light version, on off-white paper rather than white. **`Super+X`, then
+`D`** switches the whole desktop to the other one at once, and so do the palette's "Toggle:
+Light / dark" and, in a terminal, `spark-theme light`, `dark` or `toggle`. The bar, frames,
+menus, notifications, terminals, vim, tmux, PDFs in zathura, the lock screen and the
+wallpaper change together, and apps are told: browsers, GTK and Electron apps that follow
+the system switch along.
+
+**Light by day, dark at night:** pick "Appearance: Auto" in the palette, or run `spark-theme
+auto`. `DAYLIGHT` in `spark.conf` says when it is day:
+
+| `DAYLIGHT=` | Light |
+|---|---|
+| `sun` (default) | from sunrise to sunset at the city your time zone is named after. This machine works the times out; nothing is looked up online |
+| `48.86,2.35` | the same, for your own latitude and longitude |
+| `07:30-19:00` | between fixed hours |
+
+`Super+X` then `D` still switches by hand; the schedule takes over again at the next sunrise
+or sunset. `spark-theme status` says what shows now, and until when.
+
+- btop reads its colours only when it starts, so reopen it. Text that a program already
+  printed in 24-bit colour keeps the colours it had.
+- Terminals that don't wear the theme (over SSH, or an editor's) keep their own background.
+  There, by day, btop brings the light theme's background along, and so does vim where it
+  uses 24-bit colour; over plain SSH vim and printed text take that terminal's own colours.
+- A white web page or document stays as white as its author made it (zathura's PDFs do take
+  the theme's paper; `i` there shows the original).
+- Apps read GNOME's own `color-scheme` setting, so the session borrows it and puts it back
+  when you log out. If it could not (a power cut in the light), GNOME stays light until the
+  next Spark i3 login and logout, or until you set its style in GNOME's Settings.
+- A theme of your own gets a light version worked out from its colours the first time one is
+  needed, as `themes/NAME-light.theme`, and again when you change the dark file. To adjust it
+  by hand, edit it and delete its first line.
+
+### Theme files
 
 A theme is a `themes/NAME.theme` file of `key=value` lines. These templates use it:
 
@@ -844,6 +895,7 @@ command takes `-h`.
 | Command | Does |
 |---|---|
 | `spark-theme [pick\|list\|current\|render\|apply NAME\|check\|from-image IMG]` | Themes: the picker (no argument), switch, render, validate (`check --verbose`: contrast), build one from a picture |
+| `spark-theme light\|dark\|auto\|toggle\|status` | [Light and dark](#light-and-dark): switch, follow the sun, or print what shows now |
 | `spark-keys [--page P] \| --print [P]` | The cheatsheet; `--print` writes plain text |
 | `spark-palette` | The command palette |
 | `spark-launch TARGET` | Launch a tool (`terminal`, `browser`, `files`, `monitor`, `gpu`, `visualizer`, `fetch`, `showcase`, `edit-config i3\|vim\|tmux\|...`, ...). A terminal always opens: when alacritty is missing or cannot start, x-terminal-emulator does, with a note saying why |
@@ -865,7 +917,7 @@ command takes `-h`.
 | `spark-power [menu\|lock\|logout\|reboot\|poweroff]` | Power menu (confirms; no suspend) |
 | `spark-dropdown` | The dropdown terminal |
 | `spark-autotile [--toggle-center]` | Autotiling and ultrawide-centring daemon |
-| `spark-session`, `spark-autostart`, `spark-hotplug` | Session plumbing (started for you) |
+| `spark-session`, `spark-autostart`, `spark-hotplug`, `spark-daylight` | Session plumbing (started for you). `spark-daylight` switches light and dark by the clock |
 
 ## Troubleshooting
 
@@ -891,7 +943,7 @@ command takes `-h`.
 | `MOD=alt` is set, but Super still drives i3 | Reload i3 (`Super+Shift+C`). If that changes nothing, restart it (`Super+Shift+R`) or log in again: a reload applies MOD through spark-autostart's reload watcher, a restart or a login always does. i3 reads the modifier from the X resources `spark.mod` and `spark.alt` (`xrdb -query \| grep spark`), which spark-session sets at login and spark-autostart at every start, restart and reload |
 | "Spark i3" is not in the gear menu | `ls /usr/share/xsessions/spark-i3.desktop`; if missing, run `./setup-system.sh` |
 | The session drops back to the login screen | Check that the repo is at `~/spark-desktop` and run `./install.sh` (it restores the scripts' execute bits); then `journalctl -b \| grep spark-i3-session`. A broken checkout falls back to plain i3 rather than failing |
-| Something looks different in GNOME | Only the shared app configs (alacritty, rofi, btop, vim, tmux, ...) apply there. Nothing here touches gsettings, `mimeapps.list` or `~/.config/autostart`, and `./uninstall.sh` restores your old files. The packages themselves add launchers to GNOME's app grid (picom, Rofi, Rofi Theme Selector, ImageMagick, ARandR, CopyQ, btop, nvtop, ranger, Zathura, PulseAudio Volume Control, Alacritty, GVim), a system picom autostart that exits at once under GNOME (mutter already composites), and plain "i3" / "i3 (with debug log)" entries in the login gear menu: pick **Spark i3** instead. Notifications in GNOME stay GNOME's: the D-Bus file install.sh links starts dunst only under i3 (install.sh has the session bus re-read it; if it said the bus did not answer, run `systemctl --user reload dbus`) |
+| Something looks different in GNOME | Only the shared app configs (alacritty, rofi, btop, vim, tmux, ...) apply there. The session borrows one GNOME setting, light or dark (`color-scheme`), and puts it back at logout ([Light and dark](#light-and-dark)). Nothing here touches other gsettings, `mimeapps.list` or `~/.config/autostart`, and `./uninstall.sh` restores your old files. The packages themselves add launchers to GNOME's app grid (picom, Rofi, Rofi Theme Selector, ImageMagick, ARandR, CopyQ, btop, nvtop, ranger, Zathura, PulseAudio Volume Control, Alacritty, GVim), a system picom autostart that exits at once under GNOME (mutter already composites), and plain "i3" / "i3 (with debug log)" entries in the login gear menu: pick **Spark i3** instead. Notifications in GNOME stay GNOME's: the D-Bus file install.sh links starts dunst only under i3 (install.sh has the session bus re-read it; if it said the bus did not answer, run `systemctl --user reload dbus`) |
 
 ## File layout
 
@@ -912,7 +964,7 @@ spark-desktop/
 │   ├── vim/                   vimrc (~/.vimrc links here), colors/spark.vim (generated)
 │   ├── tmux/                  spark-theme.conf (generated; ~/.tmux.conf sources it)
 │   └── dbus/                  the notification service file (dunst only under i3)
-├── themes/                    *.theme palettes
+├── themes/                    *.theme palettes; NAME-light.theme is NAME in the light
 ├── templates/                 colour templates → generated files in config/
 ├── cheatsheets/               static cheatsheet pages (*.tsv)
 ├── wallpapers/                rendered wallpapers (README.md: the styles)
@@ -966,8 +1018,9 @@ These hold everywhere in the repo:
   files.
 - **Reversible:** everything `install.sh` replaces is backed up first, and
   `uninstall.sh` puts it back. User data is never deleted.
-- **GNOME stays as it is:** no gsettings changes, no edits to your `mimeapps.list`, no
-  autostart entries. i3-only behaviour lives in i3-only files (the D-Bus file only keeps
+- **GNOME stays as it is:** no edits to your `mimeapps.list`, no autostart entries, and no
+  gsettings changes that outlive the session: only `color-scheme` (light or dark) is
+  borrowed, since that is where apps look, and it is put back at logout. i3-only behaviour lives in i3-only files (the D-Bus file only keeps
   dunst out of GNOME).
 - **Degrades quietly:** no NVIDIA GPU, Tailscale, ibus, audio or network just means a
   quieter bar, never an error loop.

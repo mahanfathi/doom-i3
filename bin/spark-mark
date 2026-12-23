@@ -110,11 +110,12 @@ goto() {
   fi
 
   # Aligned columns (the menu font is monospace): mark in the accent, the workspace in the
-  # secondary tone (72 % of the row's colour, above 4.5:1 on every theme), then the title.
+  # secondary tone (spark_soft: above 4.5:1 on every theme), then the title.
+  soft=$(spark_soft)
   for i in "${!marks[@]}"; do
     printf -v mark '%-*s' "$mw" "${marks[i]}"
     printf -v ws '%-*s' "$ww" "${spaces[i]}"
-    rows+=("<span weight=\"bold\" foreground=\"${T_accent:-#bb9af7}\">$(pango "$mark")</span>  <span alpha=\"72%\">$(pango "$ws")</span>  $(pango "${titles[i]}")")
+    rows+=("<span weight=\"bold\" foreground=\"${T_accent:-#bb9af7}\">$(pango "$mark")</span>  <span alpha=\"$soft\">$(pango "$ws")</span>  $(pango "${titles[i]}")")
   done
 
   # Each single-letter (or digit) mark also becomes a rofi hotkey, so Super+' a jumps straight

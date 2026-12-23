@@ -1,0 +1,45 @@
+# Gruvbox Light (soft): cream paper, burnt orange accent; the light version of gruvbox.theme.
+# Gruvbox's own soft surfaces and its "faded" colours, darkened to 4.5:1 where they were not.
+# See midnight-light.theme for how the keys work in a light theme.
+name=Gruvbox Light
+wallpaper_style=dunes
+gtk_theme=Yaru
+icon_theme=Yaru
+
+bg=#f2e5bc
+bg_dark=#ebdbb2
+bg_alt=#e0cfa9
+bg_hl=#d5c4a1
+border=#bdae93
+fg=#353130
+fg_dim=#49423f
+muted=#75685d
+accent=#9d3100
+accent2=#005f71
+on_accent=#f2e5bc
+urgent=#9d0006
+warn=#794d00
+ok=#5d5800
+info=#276140
+
+color0=#e0cfa9
+color1=#9d0006
+color2=#5f5b00
+color3=#7d4e00
+color4=#006173
+color5=#8b3c6e
+color6=#2a6342
+color7=#49423f
+color8=#75685d
+color9=#9d0006
+color10=#6d6800
+color11=#8f5a00
+color12=#006679
+color13=#943973
+color14=#2f724b
+color15=#353130
+
+cursor=#9d3100
+cursor_text=#f2e5bc
+selection_bg=#e4c199
+selection_fg=#353130

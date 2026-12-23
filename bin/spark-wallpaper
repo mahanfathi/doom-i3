@@ -10,7 +10,7 @@
 # Renders are wallpapers/<theme>-<style>-<W>x<H>.png for the default layout, and
 # ...-<W>x<H>-s<seed>.png once `new` has picked another one (the seed lives in
 # $SPARK_STATE/wallpaper-seed and is shared by every theme and style, so switching either
-# keeps the layout).
+# keeps the layout). <theme> is the version on screen: midnight, or midnight-light by day.
 #
 # Every set, new and style also refreshes two pictures that other parts read (DESIGN.md
 # 17.4), in ${XDG_CACHE_HOME:-~/.cache}/spark-desktop/: panel.png, a portrait crop for
@@ -64,13 +64,14 @@ theme_ok() {  # theme_ok NAME: a plain theme id with a file in themes/ (ids end 
   [ -r "$SPARK/themes/$1.theme" ]
 }
 
-theme_name() {  # THEME if it is valid, else midnight (a typo shouldn't cost the wallpaper)
-  if theme_ok "$THEME"; then echo "$THEME"; else echo midnight; fi
+theme_name() {  # THEME (its light version while that shows) if it is valid, else midnight:
+                # a typo shouldn't cost the wallpaper
+  if theme_ok "$THEME"; then spark_theme_id "$THEME"; else spark_theme_id midnight; fi
 }
 
 theme_get() {  # theme_get THEME KEY → the key's value from themes/THEME.theme, or nothing
   local var="T_$2"
-  ( unset "$var"; spark_theme_load "$1" >/dev/null 2>&1; printf '%s' "${!var:-}" )
+  ( unset "$var"; spark_theme_load "$1" dark >/dev/null 2>&1; printf '%s' "${!var:-}" )   # dark: THEME as it is
 }
 
 theme_picture() {  # theme_picture THEME → the theme's own picture, if it has a usable one
@@ -295,9 +296,10 @@ ident() {  # ident FILE → what changes when FILE's picture does. Renders are r
   esac
 }
 
-derive() {  # derive PICTURE WxH: refresh panel.png and lock.png when the picture changed
-  local src="$1" size="$2" stamp old="" py rc
-  stamp="$src|$(ident "$src")|$size|v$(gen_version)"
+derive() {  # derive PICTURE WxH: refresh panel.png and lock.png when the picture (or light and dark) changed
+  local src="$1" size="$2" stamp old="" py rc light=()
+  [ "$(spark_shown)" = light ] && light=(--light)
+  stamp="$src|$(ident "$src")|$size|v$(gen_version)${light:+|light}"
   [ -r "$CACHE/wallpaper.stamp" ] && read -r old <"$CACHE/wallpaper.stamp"
   if [ "$old" = "$stamp" ] && [ -s "$CACHE/panel.png" ] && [ -s "$CACHE/lock.png" ]; then
     return 0
@@ -309,7 +311,7 @@ derive() {  # derive PICTURE WxH: refresh panel.png and lock.png when the pictur
   fi
   {
     flock -w 60 7 || return 1
-    "$py" -I "$GEN" --derive "$src" --size "$size" --panel "$CACHE/panel.png" --lock "$CACHE/lock.png"
+    "$py" -I "$GEN" --derive "$src" --size "$size" --panel "$CACHE/panel.png" --lock "$CACHE/lock.png" "${light[@]}"
   } 7>"$SPARK_RUN/wallpaper-derive.lock"
   rc=$?
   if [ "$rc" -ne 0 ]; then
@@ -325,7 +327,7 @@ has_root_picture() {  # is some wallpaper already showing (feh sets _XROOTPMAP_I
 }
 
 solid() {  # plain bg_dark: instant, and the fallback when there is no picture
-  spark_theme_load "$(theme_name)" 2>/dev/null
+  spark_theme_load "$(theme_name)" dark 2>/dev/null
   have xsetroot && xsetroot -solid "${T_bg_dark:-#16161e}" 2>/dev/null
   return 0
 }

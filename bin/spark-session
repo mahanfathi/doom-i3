@@ -75,6 +75,16 @@ if [ -d /usr/share/icons/Yaru/cursors ]; then
   slog "set XCURSOR_THEME=Yaru XCURSOR_SIZE=24"
 fi
 
+# Light or dark (APPEARANCE in spark.conf), before anything reads the generated colours: with
+# auto the sun may have risen or set since the last login.
+if [ -x "$SPARK/bin/spark-theme" ]; then
+  timeout 10 "$SPARK/bin/spark-theme" sync --files >>"$LOG" 2>&1
+  case $? in
+    0|10) slog "theme: $(spark_theme_id) (APPEARANCE=$(spark_appearance))" ;;
+    *) slog "spark-theme sync failed; keeping the colours of the last login" ;;
+  esac
+fi
+
 # X resources before i3 starts: i3 reads Xft.dpi and the cursor theme only at start-up, and
 # its main modifier (MOD in spark.conf: the resources spark.mod and spark.alt) whenever it
 # loads its config.
@@ -89,7 +99,8 @@ fi
 # Per-login state from an earlier session (the user runtime dir outlives logouts when an
 # SSH session is open): autostart markers, display hook state, caps override, one-time hints.
 rm -f "$SPARK_RUN"/started-* "$SPARK_RUN"/display.sig "$SPARK_RUN"/display.fail \
-      "$SPARK_RUN"/display.noprimary "$SPARK_RUN"/caps "$SPARK_RUN"/ime-told-* 2>/dev/null
+      "$SPARK_RUN"/display.noprimary "$SPARK_RUN"/caps "$SPARK_RUN"/ime-told-* \
+      "$SPARK_RUN"/dunst-stale 2>/dev/null
 
 # --- D-Bus and systemd ----------------------------------------------------------------------
 # Display, session and IME variables only: never PATH (the venv-first login PATH must not
@@ -174,6 +185,8 @@ else
 fi
 
 # --- clean up -------------------------------------------------------------------------------
+# GNOME's own light/dark setting, if spark-theme borrowed it to tell apps which one shows.
+[ -x "$SPARK/bin/spark-theme" ] && quiet timeout 10 "$SPARK/bin/spark-theme" restore-scheme
 # The power button is logind's again (GNOME takes it over at its next login).
 [ -n "$INHIBIT" ] && kill "$INHIBIT" 2>/dev/null
 if [ "$target" = 1 ]; then

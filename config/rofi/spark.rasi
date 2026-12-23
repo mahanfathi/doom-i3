@@ -17,9 +17,9 @@
  * │          (secondary text), @bg-sheen (the window's top light) and the image-panel  │
  * │          gradients @panel-fallback, @panel-glow, @panel-scrim (see launcher.rasi). │
  * │ type     JetBrainsMono Nerd Font Medium 12 (inherited); prompt glyph 15, @accent;  │
- * │          big glyphs (power buttons) 28; content @fg; secondary @fg-soft or Pango   │
- * │          alpha='72%' (4.5:1 or better); @muted only for rules and separators,      │
- * │          never for words.                                                          │
+ * │          big glyphs (power buttons) 28; content @fg; secondary @fg-soft or a Pango │
+ * │          alpha from spark_soft / sparklib.soft (4.5:1 or better: 72 %, more on a   │
+ * │          light theme); @muted only for rules and separators, never for words.      │
  * │ window   radius 16, border 2 px @accent (the focus ring), padding 16, background   │
  * │          @bg-trans + @bg-sheen (picom blurs what shows through; its rule for Rofi  │
  * │          uses the same 16 px radius).                                              │

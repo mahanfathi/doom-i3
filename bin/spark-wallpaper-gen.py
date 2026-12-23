@@ -27,6 +27,12 @@ RGB, so glows add up the way light does; colour tints are mixed in sRGB, so a fe
 percent of a bright accent stays a few percent. The result gets a fine film grain that
 also dithers away banding in the slow dark gradients.
 
+Light themes (NAME-light) get the same scenes by day. The styles paint light onto dark; for
+a light theme they do so in the colours' negatives, and the picture is inverted at the end:
+the glow of the night becomes a wash of ink on pastel paper, a little darker than the
+windows that lie on it. Where a scene needs more than that (no stars by day, a sun that is
+not black) it asks pal.light.
+
 Deterministic: the same theme, style, size and seed always give the same picture
 (numpy's legacy RandomState stream is frozen across numpy versions), and layouts are
 defined in screen heights, so a preview shows the picture the full render will. Big
@@ -39,7 +45,7 @@ both (the uv venv, or /usr/bin/python3 with python3-numpy and python3-pil).
 --derive IMAGE writes the two pictures other parts of the desktop read (DESIGN.md 17.4):
 --panel, a 640x1000 portrait crop around the focal point for the launcher's image panel,
 and --lock, the picture filled to --size, softly blurred and darkened (the highlights
-most) for the lock screen. The focal point comes from the PNG's `spark-focus` text chunk
+most; with --light washed out towards white instead) for the lock screen. The focal point comes from the PNG's `spark-focus` text chunk
 (written by this script), else from where the picture is busiest.
 
 --thumbs DIR draws the picker's cards (square crops around the focal point, rounded
@@ -110,10 +116,33 @@ def to_srgb(c: np.ndarray) -> np.ndarray:
     return np.where(c <= 0.0031308, c * 12.92, 1.055 * c ** (1 / 2.4) - 0.055).astype(F32)
 
 
-class Palette:
-    """Theme colours as linear-light RGB, with fallbacks for sparse custom themes."""
+def hue_apart(a: np.ndarray, b: np.ndarray) -> float:
+    """Degrees between the hues of two sRGB colours."""
+    def hue(c: np.ndarray) -> float:
+        r, g, bl = (float(v) for v in c)
+        return math.degrees(math.atan2(math.sqrt(3.0) * (g - bl), 2.0 * r - g - bl))
+    return abs((hue(a) - hue(b) + 180.0) % 360.0 - 180.0)
 
-    def __init__(self, theme: dict[str, str]):
+
+def pastel(paper: np.ndarray, hue: np.ndarray, least: float, colour: float) -> np.ndarray:
+    """PAPER tinted with HUE, just as bright: by LEAST, or as much more as an off-white paper
+    needs to come out a pastel (COLOUR: the gap between its strongest and its weakest sRGB
+    channel) and not a grey."""
+    t = least
+    while t < 0.30 and np.ptp(paper + (hue - paper) * F32(t)) < colour:
+        t += 0.01
+    out = paper + (hue - paper) * F32(t)
+    return out * F32(paper.max() / out.max())
+
+
+class Palette:
+    """Theme colours as linear-light RGB, with fallbacks for sparse custom themes.
+
+    light: the theme is a light one. Its colours are then the negatives (1 - sRGB) of what
+    ends up in the picture, on a dark ground like every other theme's, and render() inverts
+    the result. ink is the same palette the right way round, for what is painted as it is."""
+
+    def __init__(self, theme: dict[str, str], negative: bool = True):
         self.srgb: dict[str, np.ndarray] = {}
         for key, value in theme.items():
             if re.fullmatch(r"#[0-9A-Fa-f]{6}", value or ""):
@@ -122,6 +151,22 @@ class Palette:
         for need in ("bg", "accent"):
             if need not in self.srgb:
                 raise KeyError(f"theme '{name}' has no {need} colour")
+        self.light = bool(to_linear(self.srgb["bg"]) @ np.array([0.2126, 0.7152, 0.0722]) > 0.18)
+        self.ink = self
+        if self.light:
+            # The paper: pastel, a step darker than the windows (bg), so they stand out on
+            # it; bg is where the scenes shade it, bg_dark most of its surface. It is tinted
+            # with accent2, or with the accent where accent2 would muddy it (teal on cream).
+            c = self.srgb
+            paper = c.get("bg_dark", c["bg"])
+            hue = c.get("accent2", c["accent"])
+            if np.ptp(paper) > 0.12 and hue_apart(paper, hue) > 90:
+                hue = c["accent"]
+            c["bg_dark"] = pastel(paper, hue, 0.07, 0.10)
+            c["bg"] = pastel(paper, hue, 0.15, 0.17)
+            if negative:
+                self.ink = Palette(theme, negative=False)
+                self.srgb = {key: F32(1.0) - value for key, value in c.items()}
 
     def s(self, *keys: str) -> np.ndarray:
         """sRGB of the first key the theme defines."""
@@ -339,7 +384,11 @@ def scatter(rng: np.random.RandomState, n: int, aspect: float, y0: float, y1: fl
 
 def star_field(rng: np.random.RandomState, pal: Palette, width: int, height: int, count: int,
                y0: float, y1: float, brightness: float, accept=None, hue=None) -> Stars:
-    """Mostly faint stars, a few brighter, tinted from fg toward hue (default accent2)."""
+    """Mostly faint stars, a few brighter, tinted from fg toward hue (default accent2). None
+    by day: on paper they would be specks of dirt."""
+    if pal.light:
+        none = np.zeros(0, dtype=F32)
+        return Stars(none, none, none, none, np.zeros((0, 3), dtype=F32), width)
     aspect = width / height
     x, y = scatter(rng, count, aspect, y0, y1, accept)
     n = len(x)
@@ -360,10 +409,11 @@ def vignette(nx: np.ndarray, ny: np.ndarray, strength: float) -> np.ndarray:
 
 class Scene:
     """What a style hands to the renderer: a painter of full-resolution linear-RGB rows,
-    the focal point (fractions of width and height) and the amount of film grain."""
+    the focal point (fractions of width and height), the amount of film grain, and whether
+    the rows are a negative (see Palette)."""
 
-    def __init__(self, paint, focus: tuple[float, float], grain: float):
-        self.paint, self.focus, self.grain = paint, focus, grain
+    def __init__(self, paint, focus: tuple[float, float], grain: float, negative: bool = False):
+        self.paint, self.focus, self.grain, self.negative = paint, focus, grain, negative
 
 
 # --- style: aurora ------------------------------------------------------------------
@@ -450,6 +500,8 @@ def aurora(pal: Palette, width: int, height: int, seed: int) -> Scene:
                   - F32(0.012) * smoothstep(0.2, 0.9, line_noise(noise, xf, 3.0, roff + 77.0, 2)))
     far_col = tint(pal.bg_dark * F32(0.5), sky_low, 0.35)
     near_col = pal.bg_dark * F32(0.35)
+    if pal.light:                                         # by day the land is darker than the sky
+        far_col, near_col = tint(pal.bg, pal.accent2, 0.13), tint(pal.bg, pal.accent2, 0.30)
     ripple_x = (line_noise(noise, xf, 2.5, roff + 120.0, 3)
                 + F32(0.6) * line_noise(noise, xf, 11.0, roff + 150.0, 2))[None, :]
 
@@ -492,7 +544,7 @@ def aurora(pal: Palette, width: int, height: int, seed: int) -> Scene:
             out[i0:] = mir * (ripple * fade)[..., None]
         return out * vignette(nx, y, 0.35)[..., None]
 
-    return Scene(paint, (focus[0], min(max(focus[1], 0.15), 0.85)), 1.4)
+    return Scene(paint, (focus[0], min(max(focus[1], 0.15), 0.85)), 1.4, pal.light)
 
 
 # --- style: dunes -------------------------------------------------------------------
@@ -505,13 +557,21 @@ def dunes(pal: Palette, width: int, height: int, seed: int) -> Scene:
     sx = A * 0.5 + side * A * rng.uniform(0.12, 0.19)
     sy = rng.uniform(0.555, 0.575)
     radius = 0.08
-    deep = pal.bg_dark * F32(0.6)
-    warm = tint(pal.bg_dark, pal.accent, 0.32)           # horizon near the sun
-    cool = tint(pal.bg_dark, pal.accent2, 0.10)          # horizon away from it
-    sun_hi, sun_lo = lift(pal.accent, pal.fg, 0.75), lift(pal.accent, pal.fg, 0.3)
+    day, pal = pal.light, pal.ink
+    if day:   # a coloured sun low over ranges that deepen towards you
+        white = to_linear(np.ones(3, dtype=F32))
+        deep = tint(pal.bg_dark, white, 0.35)
+        warm = tint(tint(pal.bg_dark, white, 0.2), pal.accent, 0.26)
+        cool = tint(pal.bg_dark, pal.accent2, 0.08)
+        sun_hi, sun_lo = tint(pal.accent, white, 0.22), tint(pal.accent, white, 0.05)
+    else:
+        deep = pal.bg_dark * F32(0.6)
+        warm = tint(pal.bg_dark, pal.accent, 0.32)       # horizon near the sun
+        cool = tint(pal.bg_dark, pal.accent2, 0.10)      # horizon away from it
+        sun_hi, sun_lo = lift(pal.accent, pal.fg, 0.75), lift(pal.accent, pal.fg, 0.3)
 
     # Sky, the glow along the horizon and the sun's halo, at low resolution. The land is
-    # backlit: everything below is darker than the sky behind it.
+    # backlit: everything below is darker than the sky behind it (by day as by night).
     w4, h4 = low_size(width, height, 360)
     xs, ys = axes(w4, h4, A)
     X, Y = xs[None, :], ys[:, None]
@@ -523,7 +583,11 @@ def dunes(pal: Palette, width: int, height: int, seed: int) -> Scene:
     r = np.sqrt((X - F32(sx)) ** 2 + (Y - F32(sy)) ** 2)
     halo = (F32(0.45) * np.exp(-r / F32(0.045)) + F32(0.20) * np.exp(-r / F32(0.16))
             + F32(0.06) * np.exp(-r / F32(0.55)) + F32(0.12) * band)
-    sky = sky + (halo * smoothstep(0.0, 0.4, Y))[..., None] * pal.accent * F32(0.45)
+    halo = (halo * smoothstep(0.0, 0.4, Y))[..., None]
+    if day:
+        sky = tint(sky, tint(pal.accent, white, 0.25), halo * F32(0.55))
+    else:
+        sky = sky + halo * pal.accent * F32(0.45)
     sky_f = Field(sky, width, height)
 
     # Ranges, far to near: craggy peaks in sunlit haze, then hills, then long dark dunes.
@@ -532,6 +596,11 @@ def dunes(pal: Palette, width: int, height: int, seed: int) -> Scene:
     shade = [tint(warm, pal.bg_dark, 0.30), tint(warm, pal.bg_dark, 0.58),
              tint(tint(pal.bg_dark, pal.accent2, 0.12), pal.bg_dark * F32(0.8), 0.35),
              tint(pal.bg_dark * F32(0.62), pal.accent2, 0.04), pal.bg_dark * F32(0.38)]
+    if day:
+        land = tint(pal.accent2, pal.fg, 0.35)
+        haze = tint(warm, cool, 0.5)
+        shade = [tint(warm, pal.accent, 0.10), tint(tint(haze, pal.accent, 0.12), land, 0.12),
+                 tint(haze, land, 0.26), tint(haze, land, 0.42), tint(haze, land, 0.60)]
     specs = [  # (base, amplitude, frequency, craggy)
         (0.64, 0.17, 1.5, True),
         (0.70, 0.15, 1.1, True),
@@ -541,7 +610,7 @@ def dunes(pal: Palette, width: int, height: int, seed: int) -> Scene:
     ]
     n = len(specs)
     sun_side = np.exp(-np.abs(xf - F32(sx)) / F32(0.45)).astype(F32)
-    mist_col = tint(warm, lift(pal.accent, pal.fg, 0.2), 0.25)
+    mist_col = tint(warm, white, 0.55) if day else tint(warm, lift(pal.accent, pal.fg, 0.2), 0.25)
     layers = []
     for i, (base, amp, freq, craggy) in enumerate(specs):
         f = i / (n - 1)
@@ -563,7 +632,7 @@ def dunes(pal: Palette, width: int, height: int, seed: int) -> Scene:
     stars = star_field(srng, pal, width, height, int(120 * A), 0.05, 0.42, 0.35)
     nx = ((np.arange(width, dtype=F32) + F32(0.5)) / F32(width))[None, :]
     xpix = xf[None, :]
-    rim_col = lift(pal.accent, pal.fg, 0.4)
+    rim_col = tint(pal.accent, white, 0.5) * F32(0.6) if day else lift(pal.accent, pal.fg, 0.4)
     mist_x = (F32(0.35) + F32(0.65) * sun_side)[None, :]
 
     def paint(r0: int, r1: int) -> np.ndarray:
@@ -589,7 +658,7 @@ def dunes(pal: Palette, width: int, height: int, seed: int) -> Scene:
             if mist is not None:                            # glowing mist in the valley
                 band = np.exp(-((y - F32(mist[0] + 0.012)) / F32(0.024)) ** 2) * F32(mist[1]) * mist_x
                 out = out + (mist_col - out) * band[..., None]
-        return out * vignette(nx, y, 0.3)[..., None]
+        return out * vignette(nx, y, 0.12 if day else 0.3)[..., None]
 
     return Scene(paint, (sx / A, sy), 2.2)
 
@@ -666,7 +735,7 @@ def waves(pal: Palette, width: int, height: int, seed: int) -> Scene:
                 out = out + (col * fade - out) * inside[..., None]
         return out * vignette(nx, y, 0.35)[..., None]
 
-    return Scene(paint, (fx / A, fy), 2.2)
+    return Scene(paint, (fx / A, fy), 2.2, pal.light)
 
 
 # --- style: nebula ------------------------------------------------------------------
@@ -703,10 +772,10 @@ def nebula(pal: Palette, width: int, height: int, seed: int) -> Scene:
     dust = smoothstep(0.52, 0.72, F32(0.5) + F32(0.5) * fbm(noise, pp * F32(1.9) + F32(o[8]), qq * F32(1.9) + F32(o[9]), 5))
     dust = dust * smoothstep(0.15, 0.6, mask)
     # thin gas glows accent2, dense gas accent, the hottest knots near white
-    c_hi = lift(pal.accent, pal.fg, 0.6)
+    c_hi = pal.accent if pal.light else lift(pal.accent, pal.fg, 0.6)   # (no burnt knots by day)
     ramp = pal.accent2 + (pal.accent - pal.accent2) * smoothstep(0.15, 0.55, dens)[..., None]
     ramp = ramp + (c_hi - ramp) * smoothstep(0.6, 1.1, dens * core)[..., None]
-    emit = ramp * (dens ** F32(1.3) * F32(0.42))[..., None]
+    emit = ramp * (dens ** F32(1.3) * F32(0.20 if pal.light else 0.42))[..., None]   # a lighter wash by day
     emit += pal.accent2 * (smoothstep(0.2, 0.8, cloud * mask) * F32(0.035))[..., None]
     emit *= (F32(1.0) - F32(0.75) * dust)[..., None]
     glow = blur(emit, 0.04 * h3) * F32(0.40) + blur(emit, 0.15 * h3) * F32(0.30)
@@ -731,7 +800,7 @@ def nebula(pal: Palette, width: int, height: int, seed: int) -> Scene:
         out += pts * smoothstep(0.03, 0.09, y)[..., None]
         return out * vignette(nx, y, 0.3)[..., None]
 
-    return Scene(paint, (fx / A, fy), 1.5)
+    return Scene(paint, (fx / A, fy), 1.5, pal.light)
 
 
 # --- style: contours ----------------------------------------------------------------
@@ -813,7 +882,7 @@ def contours(pal: Palette, width: int, height: int, seed: int) -> Scene:
         out = out + (ink - out) * a + ink * (halo * keep * F32(0.12))[..., None]
         return out * vignette(nx, y, 0.35)[..., None]
 
-    return Scene(paint, (pxx / A, pyy), 1.3)
+    return Scene(paint, (pxx / A, pyy), 1.3, pal.light)
 
 
 RENDER = {"aurora": aurora, "dunes": dunes, "waves": waves, "nebula": nebula, "contours": contours}
@@ -833,11 +902,11 @@ def srgb8_lut() -> np.ndarray:
     return _LUT
 
 
-def finish(lin: np.ndarray, grain: float, rng: np.random.RandomState) -> np.ndarray:
-    """Linear float rows -> sRGB uint8 with luminance grain (which also dithers)."""
+def finish(lin: np.ndarray, grain: float, rng: np.random.RandomState, negative: bool = False) -> np.ndarray:
+    """Linear float rows (or their negative) -> sRGB uint8 with luminance grain (which also dithers)."""
     lut = srgb8_lut()
     idx = (np.clip(lin, 0.0, 1.0) * F32(65535.0) + F32(0.5)).astype(np.uint16)
-    s = lut[idx]
+    s = F32(255.0) - lut[idx] if negative else lut[idx]
     n = lin.shape[:2]
     noise = (rng.random_sample(n) + rng.random_sample(n) - 1.0).astype(F32)   # triangular
     s += (noise * F32(grain / 0.408))[..., None]
@@ -852,7 +921,7 @@ def render(style: str, theme: dict[str, str], width: int, height: int, seed: int
     grain_rng = np.random.RandomState((seed * 7919 + 977) % 2**32)
     for r0 in range(0, height, STRIP):
         r1 = min(height, r0 + STRIP)
-        out[r0:r1] = finish(scene.paint(r0, r1), scene.grain, grain_rng)
+        out[r0:r1] = finish(scene.paint(r0, r1), scene.grain, grain_rng, scene.negative)
     return out, scene.focus
 
 
@@ -921,7 +990,7 @@ def busiest(img: Image.Image, aspect: float) -> tuple[float, float]:
     return (x, 0.5)
 
 
-def derive(src: str, size: tuple[int, int], panel: str | None, lock: str | None) -> None:
+def derive(src: str, size: tuple[int, int], panel: str | None, lock: str | None, light: bool = False) -> None:
     with Image.open(src) as im:
         focus = None
         raw = im.info.get("spark-focus") if hasattr(im, "info") else None
@@ -947,10 +1016,16 @@ def derive(src: str, size: tuple[int, int], panel: str | None, lock: str | None)
         a = to_linear(np.asarray(small, dtype=F32) / F32(255.0))
         h, w = a.shape[:2]
         a = blur(a, 0.016 * h)                           # soft: shapes stay, detail goes
-        a = a * F32(0.6)
-        a = a / (F32(1.0) + F32(1.5) * a)                # darker, and the highlights most:
+        if light:                                        # washed out, for a clock in dark ink
+            c = to_srgb(a)
+            grey = c.mean(axis=-1, keepdims=True)        # the hues first go up, or only grey is left
+            c = np.clip(grey + F32(2.2) * (c - grey), F32(0), F32(1))
+            a = to_linear(F32(0.62) + F32(0.38) * c)
+        else:
+            a = a * F32(0.6)
+            a = a / (F32(1.0) + F32(1.5) * a)            # darker, and the highlights most:
         xs, ys = axes(w, h, 1.0)                         # a clock in fg reads anywhere on it
-        a = a * vignette(xs[None, :], ys[:, None], 0.45)[..., None]
+        a = a * vignette(xs[None, :], ys[:, None], 0.10 if light else 0.45)[..., None]
         field = Field(a, width, height)
         out = np.empty((height, width, 3), dtype=np.uint8)
         rng = np.random.RandomState(1234)
@@ -1029,7 +1104,7 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(
         prog="spark-wallpaper-gen.py",
         description="Render a wallpaper from a spark-desktop theme palette.")
-    ap.add_argument("--theme", help="theme id from themes/ (default: THEME in spark.conf)")
+    ap.add_argument("--theme", help="theme id from themes/: midnight, midnight-light (default: the one on screen)")
     ap.add_argument("--size", type=parse_size, default=(3840, 2160), help="WxH in pixels (default 3840x2160)")
     ap.add_argument("--seed", type=int, default=1, help="layout seed (default 1)")
     ap.add_argument("--out", help="output PNG path")
@@ -1039,6 +1114,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--derive", metavar="IMAGE", help="write --panel and --lock from IMAGE")
     ap.add_argument("--panel", help="with --derive: the launcher's 640x1000 portrait crop")
     ap.add_argument("--lock", help="with --derive: the darkened, blurred lock-screen picture (--size)")
+    ap.add_argument("--light", action="store_true", help="with --lock: washed out instead of darkened, for a light theme")
     ap.add_argument("--thumbs", metavar="DIR", help="render style previews into DIR")
     ap.add_argument("--image", help="with --thumbs: also preview this picture as 'image'")
     ap.add_argument("-v", "--verbose", action="store_true", help="timings (and descriptions with --list-styles)")
@@ -1058,7 +1134,7 @@ def main(argv: list[str]) -> int:
             print("spark-wallpaper-gen: --derive needs --panel and/or --lock", file=sys.stderr)
             return 2
         try:
-            derive(args.derive, args.size, args.panel, args.lock)
+            derive(args.derive, args.size, args.panel, args.lock, args.light)
         except (OSError, ValueError, Image.DecompressionBombError) as exc:
             print(f"spark-wallpaper-gen: cannot derive from {args.derive}: {exc}", file=sys.stderr)
             return 1
@@ -1066,9 +1142,9 @@ def main(argv: list[str]) -> int:
             print(f"derive {args.derive}: {time.perf_counter() - start:.2f}s", file=sys.stderr)
         return 0
 
-    name = args.theme or sparklib.load_conf()["THEME"]
+    name = args.theme or sparklib.theme_id()
     try:
-        theme = sparklib.load_theme(name)
+        theme = sparklib.read_theme(name)
     except OSError:
         print(f"spark-wallpaper-gen: no such theme '{name}' "
               f"(have: {', '.join(sparklib.theme_names())})", file=sys.stderr)

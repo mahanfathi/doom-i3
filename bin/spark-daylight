@@ -1,0 +1,155 @@
+#!/usr/bin/python3
+"""spark-daylight: light by day, dark by night (APPEARANCE=auto in spark.conf).
+
+usage: spark-daylight [-h]
+
+A small daemon, one per session; spark-theme starts it when there is something to do:
+
+  - while APPEARANCE=auto it runs `spark-theme sync` at every sunrise and sunset (or at
+    DAYLIGHT's fixed hours), which switches the whole desktop quietly. It also looks once
+    a minute, so an edited spark.conf, a clock or time zone that was changed and a machine
+    that slept through the sunset are noticed too;
+  - when i3 ends it hands GNOME its own light/dark setting back (tell_apps in spark-theme
+    borrows it). spark-session does that as well; this covers a plain i3 login and an i3
+    that was killed.
+
+With neither to do it exits. What it does is logged in spark.log; `spark-theme status`
+says what shows now and until when.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import select
+import socket
+import subprocess
+import sys
+import time
+
+SPARK = os.environ.get("SPARK_HOME") or os.path.expanduser("~/spark-desktop")
+sys.path.insert(0, os.path.join(SPARK, "lib"))
+import daylight  # noqa: E402
+import sparklib  # noqa: E402
+
+THEME = os.path.join(SPARK, "bin", "spark-theme")
+CHANGED = 10             # spark-theme sync: exit status when it switched
+RETRY = 600.0            # a sync that failed is tried again after this many seconds
+RESTART = 15.0           # how long i3 may be away (a restart in place takes about one second)
+
+
+def tick() -> float:
+    """Seconds between looks at the clock and spark.conf (SPARK_DAYLIGHT_TICK: for tests)."""
+    try:
+        return max(0.2, float(os.environ.get("SPARK_DAYLIGHT_TICK") or 60))
+    except ValueError:
+        return 60.0
+
+
+def single_instance():
+    """Hold an exclusive lock for our lifetime; None if another copy already has it."""
+    try:
+        fh = open(sparklib.RUN / "spark-daylight.lock", "a")  # noqa: SIM115 (kept open on purpose)
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return None
+    return fh
+
+
+def connect() -> socket.socket | None:
+    """A connection to this display's i3, only held to see it close; None: no i3 answers."""
+    path = ""
+    try:
+        path = subprocess.run(["i3", "--get-socketpath"], capture_output=True, text=True,
+                              timeout=3, check=False).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.connect(path or os.environ.get("I3SOCK", ""))
+    except OSError:
+        sock.close()
+        return None
+    return sock
+
+
+def reconnect() -> socket.socket | None:
+    """After i3 closed the connection: a new one if it only restarted, None if it is gone."""
+    end = time.monotonic() + RESTART
+    while time.monotonic() < end:
+        time.sleep(0.3)
+        sock = connect()
+        if sock or not sparklib.running("i3"):
+            return sock
+    return None
+
+
+def closed(sock: socket.socket, seconds: float) -> bool:
+    """Wait up to SECONDS; True as soon as i3 closes the connection."""
+    if not select.select([sock], [], [], seconds)[0]:
+        return False
+    try:
+        return not sock.recv(4096)
+    except OSError:
+        return True
+
+
+def spark_theme(*args: str) -> int:
+    try:
+        return subprocess.run([THEME, *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=120, check=False).returncode
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        sparklib.log(f"spark-theme {' '.join(args)}: {exc}")
+        return 1
+
+
+def follow(i3: socket.socket) -> None:
+    """Until i3 is gone, or there is nothing left to do."""
+    synced, retry = "", 0.0                # the version the last sync was for; no earlier than
+    while True:
+        time.tzset()                       # /etc/localtime may point elsewhere by now
+        conf = sparklib.load_conf()
+        now = time.time()
+        wait = tick()
+        if sparklib.appearance(conf) == "auto":
+            want = daylight.wanted(conf, now)
+            stale = (sparklib.RUN / "dunst-stale").exists()     # restart_dunst in spark-theme
+            if (want != synced or stale) and time.monotonic() >= retry:
+                if spark_theme("sync") in (0, CHANGED):
+                    synced = want
+                else:
+                    retry = time.monotonic() + RETRY
+            change = daylight.next_change(now, conf.get("DAYLIGHT", "sun"))
+            if change:
+                wait = min(wait, max(0.2, change - time.time() + 0.2))
+        elif not (sparklib.STATE / "gnome-color-scheme").exists():      # SCHEME_SAVED in spark-theme
+            return
+        else:
+            synced = ""
+        if closed(i3, wait):
+            i3.close()
+            i3 = reconnect()
+            if not i3:
+                return
+
+
+def main(argv: list[str]) -> int:
+    if argv:
+        print(__doc__.strip())
+        return 0 if argv[0] in ("-h", "--help") else 2
+    lock = single_instance()
+    if lock is None:
+        return 0                           # already running
+    i3 = connect()
+    if i3:
+        follow(i3)
+    if not connect():                      # the session is over (or never was one)
+        spark_theme("restore-scheme")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)

@@ -502,6 +502,28 @@ for row in pal.all_rows():
     if re.search(r"\d", tags):
         bad.append(f"palette row {row.id}: digits in its markup {tags[:60]!r}")
         break
+# ... and no word a row is found by (weight="light" matched "light" in every row, so the
+# light mode could not be found by its own name)
+rows = pal.all_rows()
+tags = {t.lower() for r in rows for t in re.findall(r"<[^>]*>", pal.render(r).split("\0")[0])}
+words = {w for r in rows for w in re.findall(r"[a-z]{2,}", f"{r.title} {r.meta} {r.hint}".lower())}
+hidden = sorted(w for w in words if any(w in t for t in tags))
+if hidden:
+    bad.append(f"palette markup holds search words that then match every row: {' '.join(hidden)}")
+def found(word):   # the rows rofi keeps for one typed word: the raw text or the meta words
+    return [r.id for r in rows if word in pal.render(r).split("\0")[0].lower() or word in r.meta.lower()]
+for word, want in (("light", "toggle.appearance"), ("dark", "toggle.appearance"),
+                   ("day", "toggle.appearance"), ("night", "toggle.appearance"), ("auto", "appearance:auto")):
+    ids = found(word)
+    if want not in ids or len(ids) > 10:
+        bad.append(f"palette: '{word}' keeps {len(ids)} rows{'' if want in ids else f', without {want}'}")
+# a title over 40 characters pushes the key hint past the menu's edge: it ends in "…"
+import html
+for r in rows:
+    left, hint = html.unescape(re.sub(r"<[^>]*>", "", pal.render(r).split("\0")[0])).split("\t")
+    cols = (len(left) // 8 + 1) * 8 + len(hint)   # the tab goes to the next multiple of 8
+    if cols > 69:                                 # palette.rasi: 800 px wide, 696 for text
+        bad.append(f"palette row too long, its key hint is cut off: {left.strip()!r}")
 # B9: a bare workspace number is turned into `workspace number N`
 for given, want in (("workspace 3", "workspace number 3"),
                     ("move container to workspace 3", "move container to workspace number 3"),
@@ -765,6 +787,128 @@ rc=2"
     result PASS mod "palette and cheatsheet rows" "Toggle: Main key (super / alt) with Super+X ▸ M / Alt+X ▸ M; the cheatsheet's System-mode row likewise"
   else
     result FAIL mod "palette and cheatsheet rows" "got: $got"
+  fi
+}
+
+check_appearance() {  # light and dark: the clock's part, the light themes, spark-theme's commands, the menus
+  section "light and dark: APPEARANCE and DAYLIGHT (DESIGN.md section 20)"
+  local c="$TMP/appearance" state="$TMP/appearance-state" log="$LOG/appearance.txt" got want t h day night end pair
+  if python3 "$CHECKS" daylight "$SPARK" >"$LOG/daylight.txt" 2>&1; then
+    result PASS appearance "lib/daylight.py" "sunrise and sunset in 4 cities, polar day and night, fixed hours, a clock change, the time zone's city, a hand switch"
+  else
+    result FAIL appearance "lib/daylight.py" "$(first "$LOG/daylight.txt")"
+  fi
+  if ! command -v vim >/dev/null || ! command -v tmux >/dev/null; then
+    result SKIP appearance "text in other terminals" "vim or tmux missing"
+  elif python3 "$CHECKS" terminals "$SPARK" >"$LOG/terminals.txt" 2>&1; then
+    result PASS appearance "text in other terminals" "13 real vims (dark, white and silent terminals, tmux, an editor, plain SSH) and btop bring the light paper along where they must; printed text uses the terminal's 16 colours there"
+  else
+    result FAIL appearance "text in other terminals" "$(first "$LOG/terminals.txt")"
+  fi
+  got=""
+  for t in themes/*.theme; do
+    t=$(basename "$t" .theme)
+    case "$t" in
+      *-light) [ -f "themes/${t%-light}.theme" ] || got+="$t has no dark version; " ;;
+      *) [ -f "themes/$t-light.theme" ] || got+="$t has no light version; " ;;
+    esac
+  done
+  got+=$(grep -m1 '^warn .*-light:' "$LOG/theme-check.txt" 2>/dev/null)   # contrast, paper that glares
+  if [ -z "$got" ]; then
+    result PASS appearance "light themes" "one for every theme; spark-theme check has no warning about them (contrast, off-white paper)"
+  else
+    result FAIL appearance "light themes" "$got"
+  fi
+  if [ ! -x bin/spark-theme ]; then
+    result SKIP appearance "bin/spark-theme" "missing or not executable"
+    return
+  fi
+  # A copy whose DAYLIGHT is fixed hours around now, or away from it: the same at any time.
+  mkdir -p "$c" "$state"
+  cp -a bin lib config cheatsheets themes templates spark.conf "$c/"
+  sed -i '/^APPEARANCE=/d; /^DAYLIGHT=/d' "$c/spark.conf"
+  h=$(TZ=UTC0 date +%-H)
+  day=$(printf '%02d:00-%02d:00' $(((h + 22) % 24)) $(((h + 3) % 24)))
+  night=$(printf '%02d:00-%02d:00' $(((h + 6) % 24)) $(((h + 9) % 24)))
+  end=${day#*-}
+  printf '%-26s# lint\n' APPEARANCE=dark "DAYLIGHT=$day" >>"$c/spark.conf"
+  ap() {  # ap ARGS... → spark-theme's output (less its note that i3 is not running) and status
+    env -u DISPLAY -u I3SOCK -u TMUX TZ=UTC0 XDG_STATE_HOME="$state" SPARK_HOME="$c" \
+      "$c/bin/spark-theme" "$@" 2>&1 | grep -v '^spark-theme: APPEARANCE='
+    echo "rc=${PIPESTATUS[0]}"
+  }
+  sums() { for pair in "${REGISTRY[@]}"; do (cd "$c" && sha256sum "${pair#*=}" 2>&1); done; }
+  ap render >/dev/null
+  sums >"$TMP/appearance-dark.sums"
+  { ap status; ap light; grep '^APPEARANCE=' "$c/spark.conf"; cut -d' ' -f1 "$state/spark-desktop/appearance"; } >"$log"
+  sums >"$TMP/appearance-light.sums"
+  { ap toggle; cut -d' ' -f1 "$state/spark-desktop/appearance"; } >>"$log"
+  sums >"$TMP/appearance-back.sums"
+  { ap auto; ap toggle; ap status; grep '^APPEARANCE=' "$c/spark.conf"; ap auto; ap status; ap bogus | tail -n1; } >>"$log"
+  want="dark
+rc=0
+Light mode.
+rc=0
+$(printf '%-26s# lint' APPEARANCE=light)
+light
+Dark mode.
+rc=0
+dark
+Auto: light until $end.
+rc=0
+Dark mode until $end.
+rc=0
+auto: dark until $end, switched by hand
+rc=0
+$(printf '%-26s# lint' APPEARANCE=auto)
+Auto: light until $end.
+rc=0
+auto: light until $end
+rc=0
+rc=2"
+  if [ "$(cat "$log")" = "$want" ]; then
+    result PASS appearance "spark-theme light, dark, auto, toggle" "saved in spark.conf (comment column kept); toggle under auto holds until the next change, auto ends that; refuses 'bogus'"
+  else
+    result FAIL appearance "spark-theme light, dark, auto, toggle" "$(diff <(printf '%s\n' "$want") "$log" | grep -m1 '^[<>]')"
+  fi
+  t=$(comm -12 <(sort "$TMP/appearance-dark.sums") <(sort "$TMP/appearance-light.sums") | awk '{ print $2 }' | tr '\n' ' ')
+  if [ -n "$t" ]; then
+    result FAIL appearance "light and back" "the same in light and dark: $t"
+  elif ! cmp -s "$TMP/appearance-dark.sums" "$TMP/appearance-back.sums"; then
+    result FAIL appearance "light and back" "dark again, but not as before: $(diff "$TMP/appearance-dark.sums" "$TMP/appearance-back.sums" | awk '/^>/ { print $3; exit }')"
+  else
+    result PASS appearance "light and back" "all ${#REGISTRY[@]} generated files change, and are byte for byte as before after switching back"
+  fi
+  # spark.conf edited by hand, or the hour passed: sync follows (exit 10), then rests (0).
+  got=""
+  sed -i "s/^DAYLIGHT=[^ ]*/DAYLIGHT=$night/" "$c/spark.conf"
+  got+="$(ap sync --files) $(cut -d' ' -f1 "$state/spark-desktop/appearance") $(ap sync --files) "
+  sed -i 's/^APPEARANCE=[^ ]*/APPEARANCE=light/' "$c/spark.conf"
+  got+="$(ap sync --files) $(cut -d' ' -f1 "$state/spark-desktop/appearance") $(ap sync --files) "
+  sed -i 's/^APPEARANCE=[^ ]*/APPEARANCE=purple/' "$c/spark.conf"
+  got+="$(ap sync --files) $(ap status) $(grep -c "APPEARANCE='purple' is not" "$state/spark-desktop/spark.log")"
+  want="rc=10 dark rc=0 rc=10 light rc=0 rc=10 dark
+rc=0 1"
+  if [ "$got" = "$want" ]; then
+    result PASS appearance "spark-theme sync" "follows DAYLIGHT and APPEARANCE edited in spark.conf, then finds nothing to do; APPEARANCE=purple means dark, logged once"
+  else
+    result FAIL appearance "spark-theme sync" "got: $(tr '\n' ' ' <<<"$got")"
+  fi
+  # What the palette and the cheatsheet's System-mode row show.
+  got=""
+  for t in dark light auto; do
+    ap "$t" >/dev/null
+    got+=$(env -u DISPLAY XDG_STATE_HOME="$state" TZ=UTC0 SPARK_HOME="$c" "$c/bin/spark-palette" --list 2>/dev/null |
+             grep -E '^(Toggle: Light|Appearance:.*✓)' | cut -f1,2 | tr '\t\n' '| ')
+  done
+  got+=$(env -u DISPLAY SPARK_HOME="$c" SPARK_KEYS_I3_CONFIG="$c/config/i3/config" SPARK_KEYS_TMUX_CONF=/nonexistent \
+           "$c/bin/spark-keys" --print i3 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'Super\+X ▸ D' | sed -E 's/  +/|/g')
+  printf '%s\n' "$got" >"$LOG/appearance-shown.txt"
+  want="Toggle: Light / dark (dark)|Super+X ▸ D Appearance: Dark ✓| Toggle: Light / dark (light)|Super+X ▸ D Appearance: Light ✓| Toggle: Light / dark (dark)|Super+X ▸ D Appearance: Auto (light by day) ✓| Super+X ▸ D|Light / dark: switch the whole desktop (with APPEARANCE=auto until the next sunrise or sunset)|System mode"
+  if [ "$got" = "$want" ]; then
+    result PASS appearance "palette and cheatsheet rows" "Toggle: Light / dark, Appearance: Light, Dark, Auto (a tick on the current one); Super+X ▸ D in both"
+  else
+    result FAIL appearance "palette and cheatsheet rows" "got: $got"
   fi
 }
 
@@ -1343,6 +1487,21 @@ check_picom() {
   else
     result FAIL picom "vendor/bin/picom shadow-spread" "built without vendor/patches/picom-shadow-spread.patch: rerun vendor/build.sh"
   fi
+  # Every patch is in the build (without picom-dock-over-shadows.patch the windows' shadows
+  # fall on the bar), and nothing cuts the shadows at the bar's edge, which outlines it.
+  local patches built
+  patches=$(cd vendor/patches && echo picom-*.patch)
+  built=$(sed -n 's/^picom [0-9a-f]* + //p' vendor/bin/VERSIONS 2>/dev/null)
+  if [ "$built" = "$patches" ]; then
+    result PASS picom "vendor/bin/VERSIONS" "picom was built with $patches"
+  else
+    result FAIL picom "vendor/bin/VERSIONS" "built with '${built:-?}', vendor/patches has '$patches': rerun vendor/build.sh"
+  fi
+  if grep -hE "dock|Polybar" -A2 config/picom/picom.conf config/picom/picom-legacy.conf | grep -v '^ *#' | grep -q 'clip-shadow-above = true'; then
+    result FAIL picom "the bar's edge" "a rule cuts the windows' shadows at the bar (clip-shadow-above): it shows as a strip across the wallpaper"
+  else
+    result PASS picom "the bar's edge" "no rule cuts the windows' shadows there"
+  fi
   picom_runs "picom v13 + picom.conf + animations" "$v13" "$HOME/.config/picom/picom.conf"
   # ANIMATIONS=off as spark-compositor runs it: a runtime config next to an empty stub.
   rt="$TMP/picom-runtime"
@@ -1662,6 +1821,13 @@ if [ -f lib/spark.sh ] && [ "$(bash -c '. "$SPARK_HOME/lib/spark.sh" && spark_mo
   bash -c '. "$SPARK_HOME/lib/spark.sh" && spark_conf_set MOD super'
   info "spark.conf: MOD=alt set back to super in this copy (the checks expect the default)"
 fi
+# The same for light and dark: `auto` would make the results depend on the hour
+# (check_appearance makes copies of its own).
+# shellcheck disable=SC2016  # expanded by the inner bash
+if [ -f lib/spark.sh ] && [ "$(bash -c '. "$SPARK_HOME/lib/spark.sh" && printf %s "$APPEARANCE"')" != dark ]; then
+  bash -c '. "$SPARK_HOME/lib/spark.sh" && spark_conf_set APPEARANCE dark'
+  info "spark.conf: APPEARANCE set back to dark in this copy (the checks expect the default)"
+fi
 check_inventory
 check_exec_bits
 check_scripts
@@ -1674,6 +1840,7 @@ check_keys
 check_search
 check_mod
 check_mod_toggle
+check_appearance
 check_display
 check_ime
 check_spec_files

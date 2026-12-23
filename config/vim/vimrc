@@ -103,6 +103,34 @@ endif
 
 let s:scheme = s:dir . '/colors/spark.vim'
 let s:fallback = ''              " the stand-in scheme while colors/spark.vim is missing
+
+" The scheme leaves the background to alacritty, which wears the same theme. In a terminal of
+" other colours the light theme paints its own, and so must the dark one where the terminal
+" is light. Vim asks for the terminal's background at the start, and for its version last:
+" once that is in (TermResponse), the background is known too. g:spark_terminal keeps it for
+" the scheme. tmux goes on telling the colour it found when you attached, so either version
+" of the theme's own background counts as alacritty.
+function! s:terminal_bg() abort
+  let l:rgb = matchlist(v:termrbgresp, 'rgb:\(\x\x\)\x*/\(\x\x\)\x*/\(\x\x\)\x*')[1:3]
+  if len(l:rgb) < 3 || index(get(g:, 'spark_bgs', []), '#' . tolower(join(l:rgb, ''))) >= 0
+    return
+  endif
+  let [l:r, l:g, l:b] = map(l:rgb, 'str2nr(v:val, 16)')
+  let g:spark_terminal = 2 * l:r + 5 * l:g + l:b > 8 * 127 ? 'light' : 'dark'
+  if &termguicolors && get(g:, 'colors_name', '') ==# 'spark' && g:spark_terminal ==# 'light' && &background ==# 'dark'
+    colorscheme spark
+  endif
+endfunction
+if !has('gui_running')
+  augroup spark_terminal
+    autocmd!
+    autocmd TermResponse * call s:terminal_bg()
+    if exists('##TermResponseAll')          " newer vims also announce each answer
+      autocmd TermResponseAll background call s:terminal_bg()
+    endif
+  augroup END
+endif
+
 if !exists('g:colors_name')
   try
     colorscheme spark

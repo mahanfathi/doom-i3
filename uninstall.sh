@@ -224,6 +224,18 @@ print_system_cleanup() {  # the sudo half is the user's call: print it, never ru
   printf '      sudo apt-get autoremove\n\n'
 }
 
+restore_scheme() {  # GNOME's own light/dark setting, if spark-theme changed it for the apps
+  local saved="${XDG_STATE_HOME:-$HOME/.local/state}/spark-desktop/gnome-color-scheme"
+  [ -s "$saved" ] || return 0
+  if dry; then
+    info "would set GNOME's light/dark style back to $(cat "$saved")"
+  elif "$SPARK/bin/spark-theme" restore-scheme; then
+    ok "GNOME's own light/dark style is set again"
+  else
+    warn "could not set GNOME's light/dark style back; choose it in Settings > Appearance"
+  fi
+}
+
 summary() {
   local btop="$HOME/.config/btop/btop.conf"
   step "Summary"
@@ -281,6 +293,7 @@ main() {
   elif have systemctl && systemctl --user daemon-reload >/dev/null 2>&1; then
     ok "systemd user units reloaded"
   fi
+  restore_scheme
 
   print_system_cleanup
   summary

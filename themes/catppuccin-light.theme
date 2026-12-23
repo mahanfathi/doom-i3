@@ -1,0 +1,47 @@
+# Catppuccin Latte, mauve accent, on eggshell: the light version of catppuccin.theme (Mocha).
+# Latte's own base (#eff1f5) glares on a big screen, so the surfaces are a softer, slightly
+# warm off-white. Text, accents and terminal colours keep Latte's hues, darkened to read as
+# well on it as on Latte's base, and at 4.5:1 or better (the official yellow, green, peach and
+# sky are 2 to 3:1 as text). See midnight-light.theme for how the keys work in a light theme.
+name=Catppuccin Latte
+wallpaper_style=nebula
+gtk_theme=Yaru-purple
+icon_theme=Yaru-purple
+
+bg=#e5e2de
+bg_dark=#dcd9d4
+bg_alt=#d5d1cb
+bg_hl=#c6c2ba
+border=#aba59c
+fg=#444660
+fg_dim=#53556d
+muted=#737589
+accent=#710ed3
+accent2=#0046c8
+on_accent=#e5e2de
+urgent=#a8002a
+warn=#913400
+ok=#166000
+info=#00587e
+
+color0=#d5d1cb
+color1=#b0002c
+color2=#186500
+color3=#7d4b00
+color4=#0049d3
+color5=#96277e
+color6=#006166
+color7=#53556d
+color8=#727387
+color9=#c90034
+color10=#1c7300
+color11=#8f5700
+color12=#0054ef
+color13=#ad2b90
+color14=#006f75
+color15=#444660
+
+cursor=#710ed3
+cursor_text=#e5e2de
+selection_bg=#cbc0e0
+selection_fg=#444660

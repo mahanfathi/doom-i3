@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Test shim for gsettings (scenario only, container only: the image has no GNOME schemas).
+# It keeps one key, org.gnome.desktop.interface color-scheme, which spark-theme sets for
+# apps and hands back when the session ends: the value in $SPARK_TEST_LOG/gsettings.value,
+# every change in gsettings.log. Any other key fails, as it does without the schema.
+dir="${SPARK_TEST_LOG:-${TMPDIR:-/tmp}}"
+if [ "${2:-} ${3:-}" != "org.gnome.desktop.interface color-scheme" ]; then
+  echo "No such schema \"${2:-}\"" >&2
+  exit 1
+fi
+value=$(cat "$dir/gsettings.value" 2>/dev/null)
+case "$1" in
+  get) printf "'%s'\n" "${value:-default}" ;;
+  set)
+    value=${4//\'/}
+    printf '%s\n' "$value" >"$dir/gsettings.value"
+    printf '%s %s\n' "$(date +%T.%3N)" "$value" >>"$dir/gsettings.log" ;;
+  *) exit 1 ;;
+esac

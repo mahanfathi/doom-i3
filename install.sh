@@ -598,6 +598,9 @@ seed_btop() {
   if [ -e "$dst" ] || [ -L "$dst" ]; then
     if grep -q '^color_theme *= *"spark"' "$dst" 2>/dev/null; then
       info "~/.config/btop/btop.conf exists ${D}(kept; btop owns it)${N}"
+      # the seed said False until the light themes came
+      ! grep -q '^theme_background *= *False' "$dst" 2>/dev/null ||
+        info "set theme_background = True in it, or light mode is hard to read in btop over SSH"
     else
       info "~/.config/btop/btop.conf exists and was kept; set color_theme = \"spark\" in it for the theme"
     fi

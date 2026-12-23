@@ -41,7 +41,7 @@ for (var i = 0, n = size(); i < n; ++i) {
   }
   var num = String(i);
   while (num.length < 3) num = " " + num;
-  out.push("<span alpha=\"72%\">" + num + "</span>  " + line);   /* the secondary tone */
+  out.push("<span alpha=\"@SOFT@\">" + num + "</span>  " + line);   /* @SOFT@: spark_soft */
 }
 if (out.length) print(out.join("\n") + "\n");
 '
@@ -100,7 +100,7 @@ menu() {
   while :; do
     args=("${base[@]}")
     [ -n "$filter" ] && args+=(-filter "$filter")
-    listing=$(cq eval -- "$LIST_JS") || { spark_notify "Clipboard history" "copyq could not list the history."; exit 1; }
+    listing=$(cq eval -- "${LIST_JS/@SOFT@/"$(spark_soft)"}") || { spark_notify "Clipboard history" "copyq could not list the history."; exit 1; }
     lines=()
     [ -n "$listing" ] && mapfile -t lines <<<"$listing"
     if [ "${#lines[@]}" -eq 0 ]; then

@@ -1,0 +1,86 @@
+picom-dock-over-shadows.patch: draw a bar on top of the shadows of the windows next to it
+(spark-desktop).
+
+i3 keeps its windows stacked above a bar, so picom draws their shadows after the bar. They
+then fall on the bar's content or, with clip-shadow-above, stop in a straight line along the
+bar's edge: a transparent bar shows as a clean strip across the wallpaper, most of all on a
+light desktop. With this patch a dock window is drawn after the windows above it that cover
+no part of it, so their shadows fade out behind the bar's content. Windows that do cover the
+bar (fullscreen, a floating window dragged over it, a menu) stay above it as before.
+Stacking, input and everything else are unchanged; it only affects windows of type dock.
+
+Applied by vendor/Dockerfile on top of the pinned v13 release commit.
+
+diff --git a/src/renderer/layout.c b/src/renderer/layout.c
+--- a/src/renderer/layout.c
++++ b/src/renderer/layout.c
+@@ -2,6 +2,7 @@
+ // Copyright (c) Yuxuan Shui <yshuiv7@gmail.com>
+ 
+ #include <stddef.h>
++#include <string.h>
+ #include <uthash.h>
+ 
+ #include <picom/types.h>
+@@ -207,6 +208,38 @@
+ //   if you stack all layers from the bottom up to that certain layer, ignoring any layers
+ //   above.
+ 
++/// Whether a layer shows any part of its window inside `box`. Shadows don't count.
++static bool layer_reaches(const struct layer *layer, struct ibox box) {
++	struct ibox window_scaled = {
++	    .origin = layer->window.origin,
++	    .size = ivec2_scale_floor(layer->window.size, layer->scale),
++	};
++	return ibox_overlap(window_scaled, box) && ibox_overlap(layer->crop, box);
++}
++
++/// Draw a dock (a bar, a panel) after the windows above it that cover no part of it. Only
++/// their shadows reach the dock. In stacking order those would fall on the dock's content
++/// or, with clip-shadow-above, end in a straight line along the dock's edge, which shows the
++/// outline of a transparent dock. This way they fall behind it. A window that does cover a
++/// part of the dock stays above it, and so does everything above that window.
++static void raise_docks(struct layer *layers) {
++	for (size_t i = dynarr_len(layers); i-- > 0;) {
++		if ((layers[i].win->window_types & (1U << WINTYPE_DOCK)) == 0) {
++			continue;
++		}
++		size_t to = i;
++		while (to + 1 < dynarr_len(layers) &&
++		       !layer_reaches(&layers[to + 1], layers[i].window)) {
++			to++;
++		}
++		if (to != i) {
++			struct layer dock = layers[i];
++			memmove(&layers[i], &layers[i + 1], (to - i) * sizeof(*layers));
++			layers[to] = dock;
++		}
++	}
++}
++
+ void layout_manager_append_layout(struct layout_manager *lm, struct wm *wm,
+                                   uint64_t root_pixmap_generation, ivec2 size) {
+ 	auto prev_layout = &lm->layouts[lm->current];
+@@ -227,16 +260,20 @@
+ 		if (!layer_from_window(&layout->layers[rank], (struct win *)w, size)) {
+ 			continue;
+ 		}
++		rank++;
++	}
++	dynarr_truncate(layout->layers, rank, layer_deinit);
++	raise_docks(layout->layers);
+ 
++	// Only now is every layer at its final rank
++	for (rank = 0; rank < dynarr_len(layout->layers); rank++) {
+ 		HASH_FIND(hh, lm->layer_indices, &layout->layers[rank].key,
+ 		          sizeof(layout->layers[rank].key), index);
+ 		if (index) {
+ 			prev_layout->layers[index->index].next_rank = (int)rank;
+ 			layout->layers[rank].prev_rank = (int)index->index;
+ 		}
+-		rank++;
+ 	}
+-	dynarr_truncate(layout->layers, rank, layer_deinit);
+ 
+ 	// Update indices. If a layer exist in both prev_layout and current layout,
+ 	// we could update the index using next_rank; if a layer no longer exist in

@@ -98,13 +98,15 @@ def toggle_states(conf: dict[str, str]) -> dict[str, str]:
         "wsicons": _on_off(conf.get("WS_ICONS", "on") == "on"),
         "caps": {"esc-ctrl": "on", "off": "off"}.get(caps, caps),
         "mod": sparklib.mod(),   # the main key: super or alt (spark-input mod-toggle)
+        "appearance": sparklib.shown(),   # the version on screen, whatever chose it
         "center": _on_off(centre),
         "zen": _on_off(zen is not None and zen not in ("off", "0", "false")),
     }
 
 
 def swatch(name: str) -> str | None:
-    """The theme picker's preview card for NAME (spark-theme draws them), if it exists."""
+    """The theme picker's preview card for NAME (spark-theme draws them; the light version's is
+    NAME-light), if it exists."""
     cache = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
     card = os.path.join(cache, "spark-desktop", "swatches", f"{name}.png")
     return card if os.path.isfile(card) else None
@@ -119,7 +121,8 @@ def theme_rows(conf: dict[str, str]) -> list[Row]:
         except OSError:
             label = name
         mark = " \u2713" if name == current else ""
-        rows.append(Row(f"theme:{name}", f"Theme: {label}{mark}", swatch(name) or "preferences-desktop-theme",
+        rows.append(Row(f"theme:{name}", f"Theme: {label}{mark}",
+                        swatch(sparklib.theme_id(name)) or "preferences-desktop-theme",
                         "", tool("spark-theme", "apply", name), meta="colour color scheme look"))
     rows.append(Row("theme:pick", "Theme: Browse all (preview cards)\u2026", "preferences-desktop-theme", "",
                     tool("spark-theme", "pick"), meta="colour color scheme look picker preview"))
@@ -130,6 +133,16 @@ def theme_rows(conf: dict[str, str]) -> list[Row]:
         rows.append(Row("theme:from-wallpaper", "Theme: Match the wallpaper picture", "image-x-generic", "",
                         (SELF, "--from-image", os.path.expanduser(wall)),
                         meta="colour color scheme photo image background"))
+    return rows
+
+
+def appearance_rows(conf: dict[str, str]) -> list[Row]:
+    current = sparklib.appearance(conf)
+    rows = []
+    for which, label in (("light", "Light"), ("dark", "Dark"), ("auto", "Auto (light by day)")):
+        mark = " \u2713" if which == current else ""
+        rows.append(Row(f"appearance:{which}", f"Appearance: {label}{mark}", "preferences-desktop-theme", "",
+                        tool("spark-theme", which), meta="light dark mode day night sunrise sunset schedule look"))
     return rows
 
 
@@ -156,6 +169,8 @@ def all_rows() -> list[Row]:
         Row("help.keys", "Help: Keybinding cheatsheet", "preferences-desktop-keyboard-shortcuts", "Super+/",
             tool("spark-keys"), meta="shortcuts keys bindings"),
         # -- toggles --------------------------------------------------------------------
+        Row("toggle.appearance", "Toggle: Light / dark", "preferences-desktop-theme", "Super+X \u25b8 D",
+            tool("spark-theme", "toggle"), st["appearance"], "light dark mode day night appearance theme look"),
         Row("toggle.compositor", "Toggle: Compositor", "picom", "",
             tool("spark-compositor", "toggle"), st["compositor"], "picom shadows blur transparency rounded corners"),
         Row("toggle.animations", "Toggle: Animations", "preferences-desktop-effects", "",
@@ -175,10 +190,11 @@ def all_rows() -> list[Row]:
             tool("spark-wsnames", "--toggle"), st["wsicons"], "workspace app icons bar names ws_icons"),
         Row("toggle.zen", "Toggle: Zen mode", "preferences-desktop-screensaver", "Super+Z",
             tool("spark-zen"), st["zen"], "focus distraction free gaps bar"),
-        Row("toggle.ime", "Toggle: Input method (EN \u2194 your second input source)", "mozc", "Super+Space",
+        Row("toggle.ime", "Toggle: Input method (EN \u2194 other)", "mozc", "Super+Space",
             tool("spark-ime", "toggle"), meta="ibus japanese mozc persian keyboard layout language"),
         Row("layout.gaps", "Layout: Reset gaps", "preferences-desktop", "", i3(gaps), meta="gaps spacing"),
         # -- looks ----------------------------------------------------------------------
+        *appearance_rows(conf),
         *theme_rows(conf),
         Row("theme.wallpaper-pick", "Wallpaper: Pick a style (previews)\u2026", "preferences-desktop-wallpaper",
             "Super+Shift+W", tool("spark-wallpaper", "pick"),
@@ -320,10 +336,12 @@ def ordered(rows: list[Row]) -> list[Row]:
 # colour), drawn once per colour into ~/.cache/spark-desktop/glyphs/ by sparklib.glyph_png.
 # Without PIL or the font, the Papirus names are used as before.
 GLYPH_BY_ID = {
-    "help.keys": "\U000f030c", "toggle.compositor": "\U000f00b5", "toggle.animations": "\U000f0674",
-    "toggle.caps": "\U000f0632", "toggle.center": "\U000f084c", "toggle.dnd": "\U000f009c",
+    "help.keys": "\U000f030c", "toggle.appearance": "\U000f050e", "toggle.compositor": "\U000f00b5",
+    "toggle.animations": "\U000f0674", "toggle.caps": "\U000f0632", "toggle.mod": "\U000f0635",
+    "toggle.center": "\U000f084c", "toggle.dnd": "\U000f009c",
     "toggle.bar": "\U000f11d8", "toggle.wsicons": "\U000f003b", "toggle.zen": "\U000f117b",
     "toggle.ime": "\U000f05ca", "layout.gaps": "\U000f11d9",
+    "appearance:light": "\U000f0599", "appearance:dark": "\U000f0594", "appearance:auto": "\U000f1a77",
     "status.vpn": "\U000f0582", "status.tailscale": "\U000f0317",
     "open.terminal": "\U000f018d", "open.dropdown": "\U000f07b7", "open.browser": "\U000f059f",
     "open.files": "\U000f0256", "open.files-gui": "\U000f0256", "open.editor": "\U000f0dc9",
@@ -358,12 +376,14 @@ def glyph_icon(row_id: str, colour: str) -> str | None:
 
 STATE_W = 6    # "(off)" fits; wider states are rare and only cost a little ranking
 HINT_W = 18    # "Super+X ▸ Shift+S" fits (with MOD=alt "Alt+X ▸ Shift+S" does too)
-# The toggle state and the key hint are secondary: the same colour as the title, in the
-# font's light weight. rofi 1.7.5 matches what you type against the raw row, markup
-# included, so this tag must hold no digit or i3 word: with alpha="72%" in every row,
-# "workspace 2" matched "Toggle: Workspace icons" (the 2 of 72 %) and ran it instead of
-# going to workspace 2.
-SOFT = '<span weight="light">'
+# The toggle state and the key hint are secondary: the same colour as the title, one weight
+# thinner ("book" is drawn with the font's Regular; the titles are Medium). rofi 1.7.5
+# matches what you type against the raw row, markup included, so this tag must hold no digit
+# and no word anyone searches for (test/lint.sh compares it with every row's words):
+#   - with alpha="72%", "workspace 2" matched "Toggle: Workspace icons" (the 2 of 72 %) and
+#     ran it instead of going to workspace 2;
+#   - with weight="light", "light" matched every row, so it did not find the light mode.
+SOFT = '<span weight="book">'
 
 
 def render(row: Row) -> str:

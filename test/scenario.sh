@@ -69,6 +69,7 @@ mkdir -p "$SHOTS" "$LOGS" || { echo "scenario: cannot write to $OUT" >&2; exit 1
 rm -f "$SHOTS"/[0-9][0-9]-*.png
 : >"$SUMMARY"
 export SPARK_TEST_LOG="$LOGS"
+export SPARK_DAYLIGHT_TICK=1   # spark-daylight looks at the time every second, not every minute
 SPARK_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/spark-desktop"
 # Shims (container only): systemctl (no systemd user manager here), a rofi wrapper that
 # records every call (argv, exit status, stderr) in logs/rofi.log, picom (the apt one, with
@@ -184,6 +185,37 @@ import sys
 from PIL import Image
 lit = Image.open(sys.argv[1]).convert("L").point(lambda v: 255 if v > 110 else 0).histogram()[255]
 sys.exit(0 if lit > 150 else 1)
+EOF
+}
+# Does anything outline the bar, or lie over its items (DESIGN.md 17.2)? Prints "EDGE SHADE",
+# in levels of 255. EDGE: the step along the bar window's lower edge where the bar shows no
+# item (its own pixels tell); windows' shadows cut off there draw the bar as a strip across
+# the wallpaper. SHADE: how much darker the items are near their lower edge than near their
+# upper one; more than a little means the shadows fall on them.
+bar_outline() {
+  local w x y bw bh
+  w=$(xdotool search --onlyvisible --class '^polybar$' 2>/dev/null | head -n1)
+  [ -n "$w" ] || return 1
+  read -r x y bw bh < <(xwininfo -id "$w" 2>/dev/null | awk '/Absolute upper-left X/ { x = $NF }
+    /Absolute upper-left Y/ { y = $NF } /Width:/ { w = $NF } /Height:/ { h = $NF }
+    END { print x, y, w, h }')
+  import -silent -window "$w" "$SC_TMP/bar-own.png" >/dev/null 2>&1 || return 1
+  import -silent -window root -crop "${bw}x$((bh + 4))+$x+$y" +repage "$SC_TMP/bar-seen.png" >/dev/null 2>&1 || return 1
+  python3 - "$SC_TMP/bar-own.png" "$SC_TMP/bar-seen.png" <<'EOF'
+import sys
+from statistics import median
+from PIL import Image
+own, seen = (Image.open(path).convert("L") for path in sys.argv[1:3])
+width, height = own.size
+at, shown = own.load(), seen.load()
+rows = [[y for y in range(height) if at[x, y] > 8] for x in range(width)]  # an item's, per column
+def edge(columns):  # the two rows above the edge against the two below it
+    steps = [shown[x, height - 2] + shown[x, height - 1] - shown[x, height] - shown[x, height + 1]
+             for x in columns if not rows[x]]
+    return abs(median(steps)) / 2 if steps else 0
+halves = range(width // 2), range(width // 2, width)  # two tiled windows, two kinds of shadow
+shade = median([shown[x, r[3]] - shown[x, r[-3]] for x, r in enumerate(rows) if len(r) > 20] or [0])
+print(round(max(map(edge, halves))), round(shade))
 EOF
 }
 zen_on() {  # the focused workspace fills the whole output: no gaps, no bar
@@ -326,6 +358,13 @@ printf 'spark-desktop scenario  %s  (Xvfb %s, %s%s)\n' "$(date '+%F %T')" "$GEOM
 if [ "$(SPARK_HOME="$SPARK" bash -c '. "$SPARK_HOME/lib/spark.sh" && spark_mod')" != "$TEST_MOD" ]; then
   SPARK_HOME="$SPARK" bash -c '. "$SPARK_HOME/lib/spark.sh" && spark_conf_set MOD "$1"' _ "$TEST_MOD"
   note "spark.conf: MOD=$(conf_value MOD super) (SPARK_TEST_MOD=$TEST_MOD)"
+fi
+# And dark, whatever it says: with `auto` the walk would depend on the hour. The light/dark
+# step switches it by key and by the clock, then back.
+# shellcheck disable=SC2016  # expanded by the inner bash
+if [ "$(conf_value APPEARANCE dark)" != dark ]; then
+  SPARK_HOME="$SPARK" bash -c '. "$SPARK_HOME/lib/spark.sh" && spark_conf_set APPEARANCE dark'
+  note "spark.conf: APPEARANCE=dark for this walk"
 fi
 say "install"
 if need install.sh; then
@@ -1096,6 +1135,119 @@ if need bin/spark-input; then
   dunstctl close-all >/dev/null 2>&1
 fi
 
+if need bin/spark-daylight; then
+  say "light and dark"
+  # System mode's d runs `spark-theme toggle`: spark.conf, every themed program, the wallpaper
+  # and what apps are told (gsettings, a shim here) change at once. With APPEARANCE=auto
+  # spark-daylight does the same by the clock; here DAYLIGHT moves instead of the clock, and
+  # spark-daylight looks every second (SPARK_DAYLIGHT_TICK, set at the top).
+  THEME_NOW=$(conf_value THEME midnight)
+  paper_of() { sed -nE 's/^bg=#?([0-9A-Fa-f]{6}).*/\1/p' "themes/$THEME_NOW$([ "$1" = light ] && echo -light).theme"; }
+  scheme() { gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null | tr -d "'"; }
+  shows() {  # shows light|dark → the state file, i3, the terminal, the bar's colours and apps agree
+    local bg; bg=$(paper_of "$1")
+    [ "$(cut -d' ' -f1 "$SPARK_STATE/appearance" 2>/dev/null)" = "$1" ] && [ "$(scheme)" = "prefer-$1" ] &&
+      grep -qi "$bg" config/i3/theme.conf && grep -qi "$bg" config/alacritty/theme.toml &&
+      grep -qi "$bg" config/polybar/colors.ini
+  }
+  brightness() { import -silent -window root -resize 5% -colorspace Gray -format '%[fx:round(100*mean)]' info: 2>/dev/null; }
+  is_bright() { [ "$(brightness)" -ge 55 ]; }
+  is_dim() { [ "$(brightness)" -le 35 ]; }
+  day_card() {  # the body of the newest "Light mode" or "Auto: …" card (closing it put it in history)
+    dunstctl close-all >/dev/null 2>&1
+    dunstctl history 2>/dev/null |
+      jq -r --arg s "$1" '[.data[0][] | select(.summary.data | startswith($s)) | .summary.data + ". " + .body.data][0] // empty' 2>/dev/null
+  }
+  has_day_card() { [ -n "$(day_card "$1")" ]; }
+  before=$(brightness)
+  pause
+  key "$M+x"
+  wait_until 3 mode_is SYSTEM
+  key d
+  if wait_until 10 shows light && [ "$(conf_value APPEARANCE dark)" = light ]; then
+    wait_until 5 has_day_card "Light mode"   # dunst restarts in the new colours, then shows it
+    card=$(day_card "Light mode")
+    wait_stable 30 2 bar_visible             # the reload watcher relaunches the bar
+    if wait_until 30 is_bright; then         # the day wallpaper of this theme is rendered now
+      pause 1.0
+      shot light
+      if [[ "$card" == *"$MN+X then D"* ]]; then
+        verdict PASS "$MN+x ▸ d light" "APPEARANCE=light, i3, terminal, bar and apps (prefer-light) follow; the screen's brightness went from $before to $(brightness) %"
+      else
+        verdict FAIL "$MN+x ▸ d light" "switched, but the notification says '${card:0:90}'"
+      fi
+      # Two tiled windows lie under the bar here, and by day their shadows show most.
+      read -r edge shade < <(bar_outline)
+      if [ -z "$shade" ] || ! running picom; then
+        verdict SKIP "  nothing outlines the bar" "no bar or no compositor to look at"
+      elif [ "$edge" -gt 10 ]; then   # 4-5 is the shadows' own slope; cut off, it was 19-24
+        verdict FAIL "  nothing outlines the bar" "a step of $edge levels along the bar's lower edge: the windows' shadows are cut there"
+      elif [ "$shade" -gt 4 ] && vendor_ok picom; then   # 1; with the shadows on them, 7-9
+        verdict FAIL "  nothing outlines the bar" "the items are $shade levels darker at the bottom: the windows' shadows fall on them"
+      else
+        verdict PASS "  nothing outlines the bar" "the windows' shadows fade out behind it: $edge levels at its edge, $shade on its items"
+      fi
+    else
+      shot light
+      verdict FAIL "$MN+x ▸ d light" "the colours changed, but the screen is still dark (brightness $(brightness) %, before $before %)"
+    fi
+  else
+    shot light
+    verdict FAIL "$MN+x ▸ d light" "APPEARANCE=$(conf_value APPEARANCE dark), shown: $(cat "$SPARK_STATE/appearance" 2>/dev/null), apps told '$(scheme)'"
+    i3-msg 'mode "default"' >/dev/null 2>&1
+  fi
+  dunstctl close-all >/dev/null 2>&1
+
+  # auto: light while DAYLIGHT's hours are around now, dark by itself once they are not.
+  daylight_hours() {  # daylight_hours FROM TO → save DAYLIGHT, in hours relative to this one
+    local h; h=$(date +%-H)
+    SPARK_HOME="$SPARK" bash -c '. "$SPARK_HOME/lib/spark.sh" && spark_conf_set DAYLIGHT "$1"' _ \
+      "$(printf '%02d:00-%02d:00' $(((h + 24 + $1) % 24)) $(((h + 24 + $2) % 24)))"
+  }
+  daylight_hours -2 3
+  bin/spark-theme auto >"$LOGS/daylight.txt" 2>&1
+  if wait_until 10 shows light && wait_until 5 running_script spark-daylight; then
+    daylight_hours 6 9                       # and now it is night
+    if wait_until 15 shows dark && wait_stable 30 2 bar_visible && wait_until 30 is_dim; then
+      verdict PASS "  auto: dark by itself" "APPEARANCE=auto: spark-daylight switched every part when DAYLIGHT's hours ended ($(conf_value APPEARANCE dark), brightness $(brightness) %)"
+    else
+      verdict FAIL "  auto: dark by itself" "shown: $(cat "$SPARK_STATE/appearance" 2>/dev/null), apps told '$(scheme)', brightness $(brightness) % (logs/state/spark.log)"
+    fi
+  else
+    verdict FAIL "  auto: dark by itself" "spark-theme auto by day: shown $(cat "$SPARK_STATE/appearance" 2>/dev/null), spark-daylight $(running_script spark-daylight && echo runs || echo 'does not run') (logs/daylight.txt)"
+  fi
+  bin/spark-theme dark >>"$LOGS/daylight.txt" 2>&1
+  wait_until 10 shows dark
+  wait_stable 30 2 bar_visible
+
+  # The palette finds the switch by its own name: every row used to match "light" (the word
+  # was in the markup), and Enter ran the first row of all, the cheatsheet.
+  if need bin/spark-palette; then
+    pause
+    key "$M+semicolon"
+    if wait_until 6 rofi_open; then
+      pause 0.6
+      xdotool type --delay 40 light
+      pause 0.9
+      shot palette-light
+      key Return
+      if wait_until 10 shows light; then
+        verdict PASS "  palette: 'light' + Enter" "finds the switch: the desktop is light (APPEARANCE=$(conf_value APPEARANCE dark))"
+      else
+        verdict FAIL "  palette: 'light' + Enter" "still $(cat "$SPARK_STATE/appearance" 2>/dev/null): another row ran?"
+      fi
+      wait_until 3 rofi_closed || close_rofi
+    else
+      verdict FAIL "  palette: 'light' + Enter" "palette did not open"
+    fi
+  fi
+  bin/spark-theme dark >>"$LOGS/daylight.txt" 2>&1   # the rest of the walk is dark, whatever happened
+  wait_until 10 shows dark
+  wait_stable 30 2 bar_visible
+  pause
+  dunstctl close-all >/dev/null 2>&1
+fi
+
 if [ "$TEST_MOD" = alt ] && need bin/spark-shot; then
   say "Super+PrtSc (MOD=alt)"
   pause
@@ -1170,7 +1322,7 @@ done
 nbars=$(n_proc polybar)
 nmon=$(i3-msg -t get_outputs 2>/dev/null | jq '[.[] | select(.active)] | length')
 [ "$nbars" -gt "${nmon:-1}" ] && dupes+=" polybar×$nbars(for ${nmon:-1} monitor)"
-for s in spark-autotile spark-hotplug spark-wsnames; do
+for s in spark-autotile spark-hotplug spark-wsnames spark-daylight; do
   n=$(pgrep -u "$(id -u)" -f "bin/$s( |$)" | wc -l)
   [ "$n" -gt 1 ] && dupes+=" $s×$n"
 done
@@ -1240,6 +1392,20 @@ if [ -f "$LOGS/rofi.log" ]; then
     note "rofi calls: $nbad warning/traceback line(s) in logs/rofi.log, reported with the steps above"
   else
     verdict FAIL "rofi calls" "$nbad warning/traceback line(s) in logs/rofi.log, e.g. $(grep -vE '^(===|---) ' "$LOGS/rofi.log" | grep -m1 -E "$ROFI_BAD" | cut -c1-80)"
+  fi
+fi
+# The session's end, last of all: apps go back to the light or dark that GNOME itself has set
+# (the gsettings shim started with 'default'; the session told apps prefer-dark or -light).
+if need bin/spark-daylight; then
+  collect_logs   # while i3 still answers
+  told=$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null | tr -d "'")
+  scheme_back() { [ "$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null)" = "'default'" ]; }
+  daylight_gone() { ! running_script spark-daylight; }
+  i3-msg exit >/dev/null 2>&1
+  if wait_until 20 scheme_back && wait_until 20 daylight_gone; then
+    verdict PASS "logout" "GNOME's color-scheme is back to 'default' (the session had set $told); spark-daylight is gone"
+  else
+    verdict FAIL "logout" "color-scheme is $(gsettings get org.gnome.desktop.interface color-scheme), not 'default'; spark-daylight $(running_script spark-daylight && echo 'still runs' || echo 'is gone')"
   fi
 fi
 exit_code=$N_FAIL

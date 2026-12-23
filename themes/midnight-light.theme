@@ -1,0 +1,50 @@
+# Midnight Light: Midnight by day. Ink on a soft lavender paper, the purple accent deepened.
+# The light version of midnight.theme: same keys, shown when APPEARANCE in spark.conf says
+# light (or auto, by day). Its surfaces run the other way: bg is the lightest, and bg_dark,
+# bg_alt, bg_hl and border get darker step by step. bg is an off-white on purpose, about as
+# bright as paper in a room (luminance 0.75 to 0.80 in every light theme): a whiter one glares
+# on a big screen. Accents, alerts and the terminal colours read at 4.5:1 or better. In the
+# terminal, black (color0) is a surface and white (color7, color15) is ink, so programs that
+# print in white stay readable.
+name=Midnight Light
+wallpaper_style=aurora
+gtk_theme=Yaru-purple
+icon_theme=Yaru-purple
+
+bg=#dfe1e9
+bg_dark=#d6d7e1
+bg_alt=#cdcfdb
+bg_hl=#bdc0cf
+border=#a0a3b6
+fg=#202440
+fg_dim=#40466c
+muted=#6d749a
+accent=#6731c1
+accent2=#00588e
+on_accent=#dfe1e9
+urgent=#aa0040
+warn=#7c4800
+ok=#355f00
+info=#0a4cbb
+
+color0=#cdcfdb
+color1=#ad0041
+color2=#336100
+color3=#784d00
+color4=#0d4fbd
+color5=#7231ba
+color6=#005d78
+color7=#40466c
+color8=#6b7197
+color9=#c5004b
+color10=#3b6f00
+color11=#8a5800
+color12=#0d5ada
+color13=#8238d6
+color14=#006b89
+color15=#202440
+
+cursor=#6731c1
+cursor_text=#dfe1e9
+selection_bg=#c4c0e4
+selection_fg=#202440

@@ -40,6 +40,8 @@ LOCK_STYLE=wallpaper
 WS_ICONS=on
 WALLPAPER_STYLE=theme
 MOD=super
+APPEARANCE=dark
+DAYLIGHT=sun
 }
 
 spark_conf_load() {  # re-read spark.conf into the current shell
@@ -146,8 +148,44 @@ spark_conf_set() {  # spark_conf_set KEY VALUE → persist in spark.conf, keepin
   printf -v "$key" '%s' "$val"
 }
 
-spark_theme_load() {  # spark_theme_load [NAME] → sets T_<key> for each key of themes/NAME.theme
-  local name="${1:-$THEME}" file key val
+# --- light and dark: APPEARANCE=dark | light | auto ------------------------------------------
+# themes/NAME-light.theme is the light version of themes/NAME.theme; THEME names the pair.
+# spark-theme renders the configs from the version APPEARANCE asks for (with auto the time
+# of day decides) and notes which in $SPARK_STATE/appearance. Everything here goes by that
+# note, so scripts always match the bar and the windows. sparklib has the same functions.
+spark_appearance() {  # spark_appearance → dark, light or auto (any case; anything else means dark)
+  local a="${APPEARANCE:-dark}"
+  case "${a,,}" in light|auto) printf '%s\n' "${a,,}" ;; *) printf 'dark\n' ;; esac
+}
+
+spark_shown() {  # spark_shown → light or dark: the version on screen (what was rendered last)
+  local which=""
+  { read -r which _ <"$SPARK_STATE/appearance"; } 2>/dev/null
+  case "$which" in
+    light|dark) ;;
+    *) if [ "$(spark_appearance)" = light ]; then which=light; else which=dark; fi ;;
+  esac
+  printf '%s\n' "$which"
+}
+
+spark_soft() {  # spark_soft → the Pango alpha of secondary text in menus (72%, or more on light themes)
+  local soft=""
+  { read -r _ _ soft _ <"$SPARK_STATE/appearance"; } 2>/dev/null
+  case "$soft" in [0-9][0-9]%|100%) ;; *) soft=72% ;; esac
+  printf '%s\n' "$soft"
+}
+
+spark_theme_id() {  # spark_theme_id [NAME [light|dark]] → its file in themes/: NAME-light or NAME
+  local name="${1:-$THEME}"
+  if [ "${2:-$(spark_shown)}" = light ] && [ -r "$SPARK/themes/$name-light.theme" ]; then
+    name="$name-light"
+  fi
+  printf '%s\n' "$name"
+}
+
+spark_theme_load() {  # spark_theme_load [NAME [light|dark]] → sets T_<key> for each key of that theme
+  local name file key val
+  name=$(spark_theme_id "${1:-$THEME}" "${2:-}")
   file="$SPARK/themes/$name.theme"
   if [ ! -r "$file" ]; then
     spark_log "theme not found: $name"
