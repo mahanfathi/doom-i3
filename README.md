@@ -189,7 +189,7 @@ changed `packages.txt` or `system/`, the summary of `install.sh` tells you to re
 | `` Super+` `` | A dropdown terminal that hides and comes back |
 | `Super+Shift+W` | Pick a wallpaper from previews of every style |
 | `Super+O`, then `I` | System info (spark-fetch) in a small floating card |
-| `Super+X` | System mode: `L` lock, `E` log out, `Shift+R` reboot, `Shift+S` power off |
+| `Super+X` | System mode: `L` lock, `E` log out, `M` main key (Super ↔ Alt), `Shift+R` reboot, `Shift+S` power off |
 | `Esc` | Leaves any mode, as in vim (`Ctrl+[` and `Enter` work too) |
 
 ## The v2 look
@@ -289,6 +289,31 @@ letters in upper case as on the keycaps, `Shift` spelled out, and a shifted symb
 written as the symbol it types on a US keyboard. So `Super+:` is `Super+Shift+;`,
 `Super+<` is `Super+Shift+,`, `Super+_` is `Super+Shift+-` and `Super+{` is
 `Super+Shift+[`.
+
+**Prefer Alt?** Press `Super+X`, then `M` (System mode), or pick "Toggle: Main key" in the
+palette (`Super+;`). Either one saves `MOD=alt` in `spark.conf` and reloads i3 in place, and
+the same keys, now `Alt+X` then `M`, switch back. From a terminal, `spark-input mod alt` (or
+`super`, or `toggle`) does the same. `MOD` edited by hand takes effect at the next reload
+(`Super+Shift+C`); if Super still drives i3 then, restart it (`Super+Shift+R`) or log in
+again. Every `Super` in this guide then means `Alt`, and the one key with both,
+`Super+Alt+N`, becomes `Alt+Super+N`. The cheatsheet, the palette, the menus and the
+notifications say Alt by themselves. What else changes:
+
+- `Super+PrtSc` stays the window screenshot. Keep away from `Alt+PrtSc`: it is the
+  kernel's SysRq chord, and while Alt is still held, `B` reboots, `O` powers off and `U`
+  remounts the disks read-only, at once (Ubuntu's `kernel.sysrq=176` allows those).
+- Apps no longer get the Alt keys i3 takes: back and forward (`Alt+←`, `Alt+→`) and tab
+  switching (`Alt+1…9`) in browsers, `Alt+D`, `Alt+F` and `Alt+E` (address bar, menus),
+  the shell's `Alt+B`, `Alt+F`, `Alt+D` and `Alt+.`, and `Alt+Tab`, which now goes to the
+  previous workspace. `Alt+Q` closes the window at once, and `Alt+X` enters System mode,
+  where `L` locks. Alt with the mouse is i3's too: Alt+drag moves a window, Alt+right-drag
+  resizes a floating one. Still free: `Alt+F4`, `Alt+Home`, `Alt+Backspace` and
+  `Alt+F1`…`Alt+F9`. The cheatsheet marks the app keys i3 takes as "taken by i3"
+  (alacritty's vi-mode `Alt+V`, tmux's `Alt+1…5` and `Alt+←/↓/↑/→`).
+- Super keys reach apps now, except `Super+Enter`, `Super+Shift+Enter` and `Super+Q`,
+  which do nothing (a terminal would take `Super+Enter` as Enter and run a half-typed
+  command), and `Super+Space`, which still switches the input method. rofi's own
+  `Super+1…0` stays as it is.
 
 ### Essentials
 
@@ -435,7 +460,7 @@ the notification history, and is quiet in do-not-disturb.
 | Key | Action |
 |---|---|
 | `Super+O` | Open mode: launch an app with one key |
-| `Super+X` | System mode: lock, log out, reboot, power off |
+| `Super+X` | System mode: lock, log out, main key, reboot, power off |
 | `Super+Shift+X` | Lock the screen now |
 | `Super+Shift+P` | Re-detect monitors |
 | `Super+Shift+C` | Reload the i3 config |
@@ -489,6 +514,7 @@ to the current workspace.
 |---|---|
 | `L` | Lock the screen |
 | `E` | Log out (asks first) |
+| `M` | Main key: switch between Super and Alt ([Prefer Alt?](#keymap)) |
 | `Shift+R` | Reboot (asks first) |
 | `Shift+S` | Power off (asks first) |
 
@@ -540,7 +566,7 @@ no typos), `Enter` runs, and `Super+;` again or `Esc` closes. It holds:
   picture, also "Theme: Match the wallpaper picture");
 - the wallpaper: pick a style from previews, the next style, the theme's own style, a new
   layout;
-- toggles: compositor, animations, Caps Lock as Esc/Ctrl, ultrawide centring,
+- toggles: compositor, animations, Caps Lock as Esc/Ctrl, the main key (Super ↔ Alt), ultrawide centring,
   do-not-disturb, the bar, workspace icons, zen mode, reset gaps;
 - the lock screen's background ("Lock screen: Wallpaper ✓", "Blurred desktop",
   "Pixelated");
@@ -672,6 +698,7 @@ and update the file for you.
 | `LOCK_STYLE` | `wallpaper` | Lock screen background: `wallpaper`, `blur` or `pixel` |
 | `WS_ICONS` | `on` | App icons next to the workspace numbers in the bar |
 | `CAPS` | `esc-ctrl` | Caps Lock: `esc-ctrl` (tap = Esc, hold = Ctrl), `esc`, `ctrl` or `off` |
+| `MOD` | `super` | The key that drives the desktop: `super`, or `alt` to press Alt wherever this guide says Super ([Prefer Alt?](#keymap)). `Super+X` then `M`, the palette's "Toggle: Main key" and `spark-input mod alt` switch it and apply it at once; edited by hand, it applies at the next i3 reload, restart or login. Anything else means `super`, with a line in `spark.log` |
 | `KEY_REPEAT` | `"300 40"` | Key repeat delay (ms) and rate (per second) |
 | `MOUSE_NATURAL_SCROLL` | `on` | Natural scrolling for every pointer |
 | `MOUSE_ACCEL` | `-0.65` | Pointer speed, -1 to 1 (libinput) |
@@ -822,7 +849,7 @@ command takes `-h`.
 | `spark-launch TARGET` | Launch a tool (`terminal`, `browser`, `files`, `monitor`, `gpu`, `visualizer`, `fetch`, `showcase`, `edit-config i3\|vim\|tmux\|...`, ...). A terminal always opens: when alacritty is missing or cannot start, x-terminal-emulator does, with a note saying why |
 | `spark-display [auto\|status]` | Lay out the monitors, or show the layout |
 | `spark-compositor toggle\|on\|off\|status\|reload\|animations [on\|off\|toggle]` | picom on or off (saved as `COMPOSITOR`), which picom runs (`status`), its motion (`ANIMATIONS`). A vendored picom that dies within a minute of starting is replaced by the apt one for that login; `on` tries it again |
-| `spark-input [apply\|caps MODE\|caps-toggle\|status]` | Keyboard repeat, Caps Lock, mouse settings |
+| `spark-input [apply\|caps MODE\|caps-toggle\|mod [super\|alt\|toggle]\|status]` | Keyboard repeat, Caps Lock, mouse settings, and the main key (`mod`: print it, or switch i3 to Super or Alt at once) |
 | `spark-ime [toggle\|status\|start\|engines]` | Input method (ibus); `engines` lists what `Super+Space` cycles through |
 | `spark-wallpaper [set\|generate\|new\|styles\|style NAME\|pick]` | Set, render or re-roll the wallpaper, or choose its style (aurora, dunes, waves, nebula, contours) |
 | `spark-shot full\|region\|window [--clip]` | Screenshots |
@@ -861,6 +888,7 @@ command takes `-h`.
 | vim's colours look off inside tmux | The theme line must be in `~/.tmux.conf` (it sets alacritty's 24-bit colour); `tmux source-file ~/.tmux.conf`, or start a new tmux server |
 | `Space y` in vim does not reach the clipboard | `vim --version \| grep clipboard` must show `+clipboard`: install `vim-gtk3` (`./setup-system.sh`) |
 | Caps Lock acts oddly | `CAPS` in `spark.conf`, or the palette's Caps Lock toggle |
+| `MOD=alt` is set, but Super still drives i3 | Reload i3 (`Super+Shift+C`). If that changes nothing, restart it (`Super+Shift+R`) or log in again: a reload applies MOD through spark-autostart's reload watcher, a restart or a login always does. i3 reads the modifier from the X resources `spark.mod` and `spark.alt` (`xrdb -query \| grep spark`), which spark-session sets at login and spark-autostart at every start, restart and reload |
 | "Spark i3" is not in the gear menu | `ls /usr/share/xsessions/spark-i3.desktop`; if missing, run `./setup-system.sh` |
 | The session drops back to the login screen | Check that the repo is at `~/spark-desktop` and run `./install.sh` (it restores the scripts' execute bits); then `journalctl -b \| grep spark-i3-session`. A broken checkout falls back to plain i3 rather than failing |
 | Something looks different in GNOME | Only the shared app configs (alacritty, rofi, btop, vim, tmux, ...) apply there. Nothing here touches gsettings, `mimeapps.list` or `~/.config/autostart`, and `./uninstall.sh` restores your old files. The packages themselves add launchers to GNOME's app grid (picom, Rofi, Rofi Theme Selector, ImageMagick, ARandR, CopyQ, btop, nvtop, ranger, Zathura, PulseAudio Volume Control, Alacritty, GVim), a system picom autostart that exits at once under GNOME (mutter already composites), and plain "i3" / "i3 (with debug log)" entries in the login gear menu: pick **Spark i3** instead. Notifications in GNOME stay GNOME's: the D-Bus file install.sh links starts dunst only under i3 (install.sh has the session bus re-read it; if it said the bus did not answer, run `systemctl --user reload dbus`) |

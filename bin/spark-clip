@@ -12,8 +12,8 @@ SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
 . "$SPARK/lib/spark.sh"
 set -u -o pipefail
 
-usage() {
-  sed -n '2,9s/^# \{0,1\}//p' "$0"
+usage() {  # the header above, its keys as for MOD
+  sed -n '2,9s/^# \{0,1\}//p' "$0" | spark_keys
 }
 
 # Every script first switches to the tab CopyQ stores the clipboard in: scripts and the

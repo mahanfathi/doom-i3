@@ -519,6 +519,255 @@ PY
   fi
 }
 
+check_mod() {  # MOD=alt in spark.conf: Alt drives i3, and every key the desktop shows says so
+  section "MOD=alt: Alt as the main modifier (spark.conf MOD; DESIGN.md section 19)"
+  local alt="$TMP/mod-alt" state="$TMP/mod-state" cfg log got rc kb t
+  if ! grep -q '^spark_mod_apply()' lib/spark.sh || [ ! -f config/i3/config ]; then
+    result SKIP mod "lib/spark.sh" "no spark_mod_apply (or no i3 config)"
+    return
+  fi
+  # A copy of the repo whose spark.conf says MOD=alt (spark_conf_set adds the line). It is
+  # rendered already (check_theme), so the i3 config's includes resolve there too.
+  mkdir -p "$alt" "$state"
+  cp -a bin lib config cheatsheets themes templates spark.conf "$alt/"
+  # shellcheck disable=SC2016  # expanded by the inner bash
+  SPARK_HOME="$alt" bash -c '. "$SPARK_HOME/lib/spark.sh" && spark_conf_set MOD alt'
+  MOD_ALT="$alt"   # for check_mod_x
+  # The setting: bash and python read it alike; an unknown value means super and is logged.
+  probe_mod() {
+    # shellcheck disable=SC2016  # expanded by the inner bash
+    SPARK_HOME="$alt" bash -c '. "$SPARK_HOME/lib/spark.sh"; spark_mod'
+    SPARK_HOME="$alt" python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import sparklib; print(sparklib.mod())' "$alt/lib"
+  }
+  got="alt: $(probe_mod | tr '\n' ' ')"
+  # shellcheck disable=SC2016  # expanded by the inner bash
+  SPARK_HOME="$alt" bash -c '. "$SPARK_HOME/lib/spark.sh" && spark_conf_set MOD Hyper'
+  got+="| Hyper: $(probe_mod | tr '\n' ' ')"
+  # shellcheck disable=SC2016  # expanded by the inner bash
+  env -u DISPLAY XDG_STATE_HOME="$state" SPARK_HOME="$alt" \
+    bash -c '. "$SPARK_HOME/lib/spark.sh"; spark_mod_apply; spark_conf_set MOD alt'
+  if grep -q "MOD='Hyper' is not super or alt; using super" "$state/spark-desktop/spark.log" 2>/dev/null; then
+    got+="(logged)"
+  fi
+  printf '%s\n' "$got" >"$LOG/mod-setting.txt"
+  if [ "$got" = "alt: alt alt | Hyper: super super (logged)" ]; then
+    result PASS mod "MOD in spark.conf" "bash and python read MOD=alt alike; MOD=Hyper means super, logged"
+  else
+    result FAIL mod "MOD in spark.conf" "$got"
+  fi
+  if python3 "$CHECKS" mod-keys "$SPARK" >"$LOG/mod-keys.txt" 2>&1; then
+    result PASS mod "spark_keys, sparklib.keys" "agree for super and alt; super changes nothing; only combinations with Super swap"
+  else
+    result FAIL mod "spark_keys, sparklib.keys" "$(first "$LOG/mod-keys.txt")"
+  fi
+  # i3 -C never reads X resources (it takes set_from_resource's fallback, Mod4), so check
+  # the config the way i3 loads it with MOD=alt: $mod Mod1 and $alt Mod4, mod-Mod1.conf.
+  cfg="$alt/config/i3/config.mod-alt"
+  # shellcheck disable=SC2016  # i3 variables, not shell ones
+  sed -e 's/^set_from_resource \$mod spark\.mod .*/set $mod Mod1/' \
+      -e 's/^set_from_resource \$alt spark\.alt .*/set $alt Mod4/' "$alt/config/i3/config" >"$cfg"
+  log="$LOG/mod-i3-validate.txt"
+  i3 -C -c "$cfg" >"$log" 2>&1
+  rc=$?
+  # shellcheck disable=SC2016  # i3 variables, not shell ones
+  if [ "$(grep -cE '^set \$(mod Mod1|alt Mod4)$' "$cfg")" -ne 2 ]; then
+    result FAIL mod "i3 -C, MOD=alt" "config/i3/config no longer sets \$mod and \$alt with set_from_resource"
+  elif [ "$rc" -eq 0 ] && ! grep -qE 'ERROR|WARN' "$log"; then
+    result PASS mod "i3 -C, MOD=alt" "\$mod Mod1, \$alt Mod4, with mod-Mod1.conf: clean"
+  else
+    result FAIL mod "i3 -C, MOD=alt" "exit $rc: $(grep -m1 -E 'ERROR|WARN' "$log" | sed 's/^.* - //' | cut -c1-90)"
+  fi
+  for t in super alt; do
+    log="$LOG/mod-dupes-$t.txt"
+    if python3 "$CHECKS" i3-dupes "$SPARK/config/i3/config" "$SPARK" "$t" >"$log" 2>&1; then
+      result PASS mod "no key bound twice, MOD=$t" "$(grep -m1 '^note:' "$log" | cut -c7-100)"
+    else
+      result FAIL mod "no key bound twice, MOD=$t" "$(first "$log")"
+    fi
+  done
+  # What the desktop shows with MOD=alt: the cheatsheet (i3 page from the live config, the
+  # TSV pages, tmux's defaults), the palette's hints and -h texts. Super+PrtSc stays: Alt+PrtSc
+  # is the kernel's SysRq chord.
+  log="$LOG/mod-shown.txt"
+  if SPARK_KEYS_I3_CONFIG="$alt/config/i3/config" SPARK_KEYS_TMUX_CONF=/nonexistent SPARK_HOME="$alt" \
+       python3 - "$alt" >"$log" 2>&1 <<'PY'
+import importlib.machinery, importlib.util, re, subprocess, sys
+spark = sys.argv[1]
+def load(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), f"{spark}/bin/{name}")
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+bad = []
+keys = load("spark-keys")
+rows = [r for _, rs in keys.build("i3")[0] for r in rs]
+shown = {r.keys: r for r in rows}
+for want in ("Alt+Enter", "Alt+Super+N", "Alt+; / Alt+:", "Alt+R \u25b8 H / \u2190", "Super+PrtSc", "Alt+1\u20260"):
+    if want not in shown:
+        bad.append(f"cheatsheet: no row {want!r}")
+for k in shown:
+    if "Super" in k and k not in ("Alt+Super+N", "Super+PrtSc"):
+        bad.append(f"cheatsheet: {k!r} still names Super")
+    if "Sys" in k or "Alt+PrtSc" in k or k in ("Super+Space", "Super+Enter", "Super+Q"):
+        bad.append(f"cheatsheet: {k!r} shows (SysRq, or a hidden mod-Mod1.conf key)")
+enter = shown.get("Alt+Enter")
+for word in ("mod+enter", "alt+enter", "alt+return", "$mod+return"):
+    if enter is None or word not in enter.meta.lower():
+        bad.append(f"cheatsheet: '{word}' does not find Alt+Enter")
+vim = [r.desc for _, rs in keys.build("vim")[0] for r in rs]
+if not any("(Alt+C shows its history)" in d for d in vim):
+    bad.append("cheatsheet vim page: the clipboard row does not say Alt+C")
+apps = [r.keys for _, rs in keys.build("apps")[0] for r in rs]
+if "Super+1\u20260" not in apps:
+    bad.append("cheatsheet apps page: rofi's own Super+1…0 changed")
+# app keys that i3 takes with MOD=alt are marked, and only those
+taken = [(p, r.keys) for p in ("terminal", "tmux", "vim", "zsh", "apps")
+         for _, rs in keys.build(p)[0] for r in rs if r.desc.endswith(keys.TAKEN_NOTE)]
+want = [("terminal", "Alt+V"), ("tmux", "Ctrl+B \u25b8 Alt+1\u20265"), ("tmux", "Ctrl+B \u25b8 Alt+\u2190/\u2193/\u2191/\u2192")]
+if taken != want:
+    bad.append(f"cheatsheet: rows marked as taken by i3: {taken}, want {want}")
+pal = load("spark-palette")
+hints = {r.id: re.sub(r"<[^>]*>", "", pal.render(r).split("\0")[0]).split("\t")[1].strip() for r in pal.all_rows()}
+if (hints.get("help.keys"), hints.get("toggle.dnd"), hints.get("shot.window")) != ("Alt+/", "Alt+Super+N", "Super+PrtSc"):
+    bad.append(f"palette: help.keys {hints.get('help.keys')!r}, toggle.dnd {hints.get('toggle.dnd')!r}, "
+               f"shot.window {hints.get('shot.window')!r}")
+for rid, h in hints.items():
+    if "Super" in h and h not in ("Alt+Super+N", "Super+PrtSc"):
+        bad.append(f"palette row {rid}: hint {h!r} still names Super")
+for cmd in ("spark-keys", "spark-palette", "spark-clip", "spark-power", "spark-autotile"):
+    out = subprocess.run([f"{spark}/bin/{cmd}", "-h"], capture_output=True, text=True).stdout
+    if "Super+" in out or "Alt+" not in out:
+        bad.append(f"{cmd} -h: keys not as for MOD=alt")
+print("\n".join(bad) or "ok")
+sys.exit(1 if bad else 0)
+PY
+  then
+    result PASS mod "cheatsheet, palette, -h with MOD=alt" "Alt+Enter, Alt+Super+N, Alt+/ …, Super+PrtSc; rofi's Super+1…0 kept; 3 app keys marked taken"
+  else
+    result FAIL mod "cheatsheet, palette, -h with MOD=alt" "$(first "$log")"
+  fi
+  # With MOD=super (this copy) no row is marked as taken.
+  log="$LOG/mod-taken-super.txt"
+  SPARK_KEYS_TMUX_CONF=/nonexistent bin/spark-keys --print all >"$log" 2>&1
+  if [ -s "$log" ] && ! grep -q 'taken by i3' "$log"; then
+    result PASS mod "no taken marks, MOD=super" "spark-keys --print all"
+  else
+    result FAIL mod "no taken marks, MOD=super" "$(grep -m1 'taken by i3' "$log" | cut -c1-90)"
+  fi
+  # The rofi keys that close a menu with its own shortcut: argv as rofi would get it.
+  mkdir -p "$TMP/fake-rofi"
+  # shellcheck disable=SC2016  # the fake rofi expands $@ itself
+  printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"$SPARK_FAKE_ROFI_ARGV"\n' >"$TMP/fake-rofi/rofi"
+  chmod +x "$TMP/fake-rofi/rofi"
+  got=""
+  for t in "$SPARK:spark-keys" "$SPARK:spark-palette" "$alt:spark-keys" "$alt:spark-palette"; do
+    rm -f "$TMP/rofi-argv.txt"
+    DISPLAY=:79 PATH="$TMP/fake-rofi:$PATH" SPARK_HOME="${t%%:*}" SPARK_FAKE_ROFI_ARGV="$TMP/rofi-argv.txt" \
+      timeout 20 "${t%%:*}/bin/${t#*:}" >/dev/null 2>&1 </dev/null
+    kb=$(grep -A1 -x -e '-kb-cancel' "$TMP/rofi-argv.txt" 2>/dev/null | tail -n1)
+    got+="${kb##*bracketleft,} "
+  done
+  printf '%s\n' "$got" >"$LOG/mod-rofi-cancel.txt"
+  if [ "$got" = "Super+slash Super+semicolon,Super+colon Alt+slash Alt+semicolon,Alt+colon " ]; then
+    result PASS mod "rofi close keys" "MOD=super: Super+slash, Super+semicolon; MOD=alt: Alt+slash, Alt+semicolon,Alt+colon"
+  else
+    result FAIL mod "rofi close keys" "got: $got"
+  fi
+  # Notifications and menus that name a key, with MOD=alt: spark-mark (no marks yet; no mark
+  # to swap with), spark-launch's force-kill refusal and spark-theme's message off i3. The
+  # stubs record what notify-send and rofi get; i3-msg fails, and xdotool offers a window
+  # whose process is PID 1 (not ours: force-kill refuses).
+  mkdir -p "$TMP/fake-ui"
+  # shellcheck disable=SC2016  # the stubs expand $@ themselves
+  printf '#!/bin/sh\nprintf "%%s\\n" "$@" >>"$SPARK_FAKE_UI"\n' >"$TMP/fake-ui/notify-send"
+  cp "$TMP/fake-ui/notify-send" "$TMP/fake-ui/rofi"
+  printf '#!/bin/sh\nexit 1\n' >"$TMP/fake-ui/i3-msg"
+  # shellcheck disable=SC2016  # the stub expands $1 itself
+  printf '#!/bin/sh\ncase "$1" in getactivewindow) echo 4242 ;; getwindowname) echo probe ;; getwindowpid) echo 1 ;; esac\n' \
+    >"$TMP/fake-ui/xdotool"
+  chmod +x "$TMP/fake-ui/"*
+  log="$LOG/mod-notify.txt"
+  : >"$log"
+  for t in "spark-mark goto" "spark-mark apply swap a" "spark-launch force-kill"; do
+    # shellcheck disable=SC2086  # $t is the command and its arguments
+    env -u DISPLAY PATH="$TMP/fake-ui:$PATH" SPARK_HOME="$alt" SPARK_FAKE_UI="$log" XDG_STATE_HOME="$state" \
+      timeout 20 "$alt/bin/"$t >/dev/null 2>&1 </dev/null
+  done
+  t=$(sed -nE 's/^THEME=([A-Za-z0-9_-]+).*/\1/p' "$alt/spark.conf" | tail -n1)
+  env -u DISPLAY SPARK_HOME="$alt" XDG_STATE_HOME="$state" XDG_CACHE_HOME="$TMP/mod-cache" \
+    timeout 60 "$alt/bin/spark-theme" apply "${t:-midnight}" >>"$log" 2>&1 </dev/null
+  got=""
+  for t in "Alt+M then a letter marks the focused window." "<b>Alt+M</b> then a letter marks a window" \
+           "Alt+M then a marks a window first." "Alt+Q closes the window politely." "(or Alt+Shift+R there)"; do
+    grep -qF -- "$t" "$log" || got+="no '$t'; "
+  done
+  grep -q 'Super' "$log" && got+="still names Super: $(grep -m1 -o '.\{0,30\}Super.\{0,20\}' "$log")"
+  if [ -z "$got" ]; then
+    result PASS mod "notifications, MOD=alt" "spark-mark, spark-launch force-kill, spark-theme: Alt+M, Alt+Q, Alt+Shift+R"
+  else
+    result FAIL mod "notifications, MOD=alt" "$got"
+  fi
+}
+
+check_mod_toggle() {  # spark-input mod: print, save and toggle MOD; the palette row; System mode's m
+  section "the main-key toggle: spark-input mod, the palette, System mode's m (DESIGN.md 19.5)"
+  local c="$TMP/mod-toggle" state="$TMP/mod-toggle-state" log="$LOG/mod-toggle.txt" got want t
+  if ! grep -q '^  mod-toggle)' bin/spark-input 2>/dev/null; then
+    result SKIP mod "main-key toggle" "bin/spark-input has no mod-toggle"
+    return
+  fi
+  # A copy whose spark.conf has a MOD line with a comment in column 27, as spark.conf does.
+  mkdir -p "$c" "$state"
+  cp -a bin lib config cheatsheets themes templates spark.conf "$c/"
+  sed -i '/^MOD=/d' "$c/spark.conf"
+  printf '%-26s# super | alt  (lint)\n' MOD=super >>"$c/spark.conf"
+  mod_cli() {  # mod_cli ARGS... → spark-input's output and exit status, without a display
+    env -u DISPLAY -u I3SOCK XDG_STATE_HOME="$state" SPARK_HOME="$c" "$c/bin/spark-input" "$@" 2>&1
+    echo "rc=$?"
+  }
+  { mod_cli mod; mod_cli mod alt; mod_cli mod; grep '^MOD=' "$c/spark.conf"; mod_cli mod toggle
+    mod_cli mod SUPER; mod_cli mod-toggle; mod_cli mod bogus; } >"$log"
+  want="super
+rc=0
+MOD=alt saved in spark.conf; i3 switches at its next reload (Super+Shift+C) or login.
+rc=0
+alt
+rc=0
+$(printf '%-26s# super | alt  (lint)' MOD=alt)
+MOD=super saved in spark.conf; i3 switches at its next reload (Alt+Shift+C) or login.
+rc=0
+MOD=super saved in spark.conf; i3 switches at its next reload (Super+Shift+C) or login.
+rc=0
+MOD=alt saved in spark.conf; i3 switches at its next reload (Super+Shift+C) or login.
+rc=0
+spark-input: mod takes super, alt or toggle
+rc=2"
+  if [ "$(cat "$log")" = "$want" ]; then
+    result PASS mod "spark-input mod, no display" "prints, saves (comment column kept) and toggles MOD, names the reload key that still runs, refuses 'bogus'"
+  else
+    result FAIL mod "spark-input mod, no display" "$(diff <(printf '%s\n' "$want") "$log" | grep -m1 '^[<>]')"
+  fi
+  # What the palette row and the cheatsheet's System-mode row show for each value.
+  got=""
+  for t in super alt; do
+    mod_cli mod "$t" >/dev/null
+    got+=$(env -u DISPLAY SPARK_HOME="$c" "$c/bin/spark-palette" --list 2>/dev/null |
+             grep -F 'Toggle: Main key' | cut -f1,2 | tr '\t' '|')
+    got+=" / "
+    got+=$(env -u DISPLAY SPARK_HOME="$c" SPARK_KEYS_I3_CONFIG="$c/config/i3/config" SPARK_KEYS_TMUX_CONF=/nonexistent \
+             "$c/bin/spark-keys" --print i3 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -F 'Main key:' | sed -E 's/  +.*//')
+    got+=" ; "
+  done
+  printf '%s\n' "$got" >"$LOG/mod-toggle-shown.txt"
+  want="Toggle: Main key (Super ↔ Alt) (super)|Super+X ▸ M / Super+X ▸ M ; Toggle: Main key (Super ↔ Alt) (alt)|Alt+X ▸ M / Alt+X ▸ M ; "
+  if [ "$got" = "$want" ]; then
+    result PASS mod "palette and cheatsheet rows" "Toggle: Main key (super / alt) with Super+X ▸ M / Alt+X ▸ M; the cheatsheet's System-mode row likewise"
+  else
+    result FAIL mod "palette and cheatsheet rows" "got: $got"
+  fi
+}
+
 check_display() {
   section "spark-display status on captured xrandr output (SPARK_XRANDR_FIXTURE)"
   local fx name out rc missing o
@@ -1292,6 +1541,92 @@ check_x_misc() {
   fi
 }
 
+i3_loaded() {  # i3_loaded → "<file>: <line>" for each bindsym/include i3 loaded (GET_CONFIG)
+  python3 - <<'PY'
+import json, os, socket, struct, subprocess
+path = subprocess.run(["i3", "--get-socketpath"], capture_output=True, text=True).stdout.strip()
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(path)
+s.sendall(b"i3-ipc" + struct.pack("=II", 0, 9))   # GET_CONFIG: includes, variables replaced
+def read(n):
+    buf = b""
+    while len(buf) < n:
+        chunk = s.recv(n - len(buf))
+        if not chunk:
+            raise SystemExit("i3 closed the socket")
+        buf += chunk
+    return buf
+size = struct.unpack("=II", read(14)[6:])[0]
+for conf in json.loads(read(size)).get("included_configs") or []:
+    for line in (conf.get("variable_replaced_contents") or "").splitlines():
+        if line.startswith(("bindsym", "include")):
+            print(f"{os.path.basename(conf['path'])}: {' '.join(line.split())}")
+PY
+}
+
+check_mod_x() {  # MOD on a real X server: the resources, then a real i3 that loads and reloads them
+  local alt="${MOD_ALT:-}" cfg log rc1 rc2 got i3pid
+  if [ -z "$alt" ] || [ ! -d "$alt" ]; then
+    result SKIP mod "spark_mod_apply on X" "no MOD=alt copy (check_mod did not run)"
+    return
+  fi
+  # shellcheck disable=SC2016  # expanded by the inner bash
+  mod_apply() { SPARK_HOME="$alt" XDG_STATE_HOME="$TMP/mod-state" bash -c '. "$SPARK_HOME/lib/spark.sh"; spark_mod_apply'; }
+  xres() { xrdb -query 2>/dev/null | awk -F':[ \t]*' '$1 == "spark.mod" || $1 == "spark.alt" { printf "%s=%s ", $1, $2 }'; }
+  mod_apply; rc1=$?
+  mod_apply; rc2=$?
+  got="$(xres)changed=$rc1 again=$rc2"
+  printf '%s\n' "$got" >"$LOG/mod-xrdb.txt"
+  if [ "$got" = "spark.alt=Mod4 spark.mod=Mod1 changed=0 again=1" ]; then
+    result PASS mod "spark_mod_apply, MOD=alt" "merges spark.mod=Mod1, spark.alt=Mod4 (says i3 must reload); a second run changes nothing"
+  else
+    result FAIL mod "spark_mod_apply, MOD=alt" "$got"
+  fi
+  # A real i3 with the real config (minus its autostart) takes Alt from the resources, then
+  # Super again after MOD=super and a reload, as spark-autostart's re-apply does it.
+  cfg="$alt/config/i3/config.lint"
+  sed '/^exec_always /d' "$alt/config/i3/config" >"$cfg"
+  log="$LOG/mod-i3.txt"
+  i3 -c "$cfg" >"$log" 2>&1 &
+  i3pid=$!
+  for _ in $(seq 50); do i3-msg -t get_version >/dev/null 2>&1 && break; sleep 0.1; done
+  i3_loaded >"$LOG/mod-i3-alt.txt" 2>&1
+  # shellcheck disable=SC2016  # expanded by the inner bash
+  SPARK_HOME="$alt" bash -c '. "$SPARK_HOME/lib/spark.sh" && spark_conf_set MOD super'
+  if mod_apply; then i3-msg reload >/dev/null 2>&1; sleep 0.5; fi
+  i3_loaded >"$LOG/mod-i3-super.txt" 2>&1
+  i3-msg exit >/dev/null 2>&1
+  wait "$i3pid" 2>/dev/null
+  got=""
+  grep -q '^config.lint: bindsym Mod1+Return exec' "$LOG/mod-i3-alt.txt" && got+="alt:Alt+Return "
+  grep -q '^mod-Mod1.conf: bindsym Mod4+Return nop' "$LOG/mod-i3-alt.txt" && got+="mod-Mod1.conf "
+  grep -q '^config.lint: bindsym Mod1+Mod4+n exec' "$LOG/mod-i3-alt.txt" && got+="Alt+Super+N "
+  # the window screenshot stays Super+PrtSc: Alt+PrtSc is the kernel's SysRq chord
+  grep -q '^config.lint: bindsym --release Mod4+Print exec' "$LOG/mod-i3-alt.txt" && got+="Super+PrtSc "
+  grep -qE 'Mod1\+Print|Sys_Req' "$LOG/mod-i3-alt.txt" || got+="no-Alt+PrtSc "
+  grep -q '^config.lint: bindsym Mod4+Return exec' "$LOG/mod-i3-super.txt" && got+="reload:Super+Return "
+  grep -q '^config.lint: include mod-Mod4.conf' "$LOG/mod-i3-super.txt" && got+="mod-Mod4.conf "
+  grep -q ' nop$' "$LOG/mod-i3-super.txt" || got+="no-nop "
+  grep -qE 'ERROR|Duplicate' "$log" && got+="i3-errors"
+  if [ "$got" = "alt:Alt+Return mod-Mod1.conf Alt+Super+N Super+PrtSc no-Alt+PrtSc reload:Super+Return mod-Mod4.conf no-nop " ]; then
+    result PASS mod "i3 loads MOD from X" "MOD=alt: Mod1 bindings, mod-Mod1.conf, Super+PrtSc; MOD=super + reload: Mod4 and mod-Mod4.conf; no i3 errors"
+  else
+    result FAIL mod "i3 loads MOD from X" "${got:-nothing matched} (lint/mod-i3-*.txt)"
+  fi
+  # rofi takes the Alt close keys (a key bound twice would bring up its error dialog).
+  got=""
+  for kb in "Escape,Control+g,Control+bracketleft,Alt+slash" \
+            "Escape,Control+g,Control+bracketleft,Alt+semicolon,Alt+colon"; do
+    rofi_live "$LOG/mod-rofi.txt" "" -show drun -kb-cancel "$kb"
+    got+="${LIVE_TITLE:-none} "
+  done
+  if [ "$got" = "rofi - apps rofi - apps " ]; then
+    result PASS mod "rofi -kb-cancel with Alt" "the cheatsheet's and the palette's Alt close keys load (no error dialog)"
+  else
+    result FAIL mod "rofi -kb-cancel with Alt" "window titles: $got"
+  fi
+}
+
 run_x_checks() {
   section "X checks (private Xvfb 1920x1080 + D-Bus session)"
   local dbus_pid
@@ -1311,6 +1646,7 @@ run_x_checks() {
   check_notify_activation
   check_on_i3
   check_x_misc
+  check_mod_x
   [ -n "$dbus_pid" ] && kill "$dbus_pid" 2>/dev/null
   xvfb_stop
 }
@@ -1319,6 +1655,13 @@ run_x_checks() {
 {
   printf 'spark-desktop lint  %s  (%s, %s)\n' "$(date '+%F %T')" "$(uname -m)" "$(i3 --version 2>/dev/null | cut -d' ' -f1-3)"
 } | tee -a "$SUMMARY"
+# The copy's spark.conf is yours: whatever MOD it says, these checks expect the default
+# (check_mod makes a MOD=alt copy of its own).
+# shellcheck disable=SC2016  # expanded by the inner bash
+if [ -f lib/spark.sh ] && [ "$(bash -c '. "$SPARK_HOME/lib/spark.sh" && spark_mod')" != super ]; then
+  bash -c '. "$SPARK_HOME/lib/spark.sh" && spark_conf_set MOD super'
+  info "spark.conf: MOD=alt set back to super in this copy (the checks expect the default)"
+fi
 check_inventory
 check_exec_bits
 check_scripts
@@ -1329,6 +1672,8 @@ check_conf
 check_i3
 check_keys
 check_search
+check_mod
+check_mod_toggle
 check_display
 check_ime
 check_spec_files

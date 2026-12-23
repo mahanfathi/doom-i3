@@ -3,7 +3,8 @@
 #  spark-desktop · i3 4.23 · a vim-flavoured tiling desktop for the DGX Spark
 # ════════════════════════════════════════════════════════════════════════════════
 #
-#  Super ($mod) drives everything, with vim's hjkl for directions:
+#  Super ($mod) drives everything, with vim's hjkl for directions (MOD=alt in spark.conf
+#  makes $mod Alt and $alt Super; the comments here keep saying Super):
 #    Super+hjkl moves focus · add Shift to move the window · add Ctrl to resize it.
 #  Modes work like vim's: Super+r resize, Super+g gaps, Super+o open, Super+x system;
 #  Esc, Enter or Ctrl+[ goes back to normal. Super+/ lists every binding (searchable)
@@ -45,8 +46,13 @@
 
 # ── 1. Variables ─────────────────────────────────────────────────────────────────────
 
-set $mod Mod4
-set $alt Mod1
+# The main modifier: Super, or Alt with MOD=alt in spark.conf. $alt is the other key, for
+# the few combinations of both ($mod+$alt+n). i3 reads them from the X resources spark.mod
+# and spark.alt, which spark-session merges before i3 starts and spark-autostart after every
+# reload (lib/spark.sh spark_mod_apply); without them, Super. A `set` in an included file
+# would not do: i3 expands this file's variables before it reads any include.
+set_from_resource $mod spark.mod Mod4
+set_from_resource $alt spark.alt Mod1
 # i3 runs commands through /bin/sh -c, which expands the ~.
 set $bin ~/spark-desktop/bin
 
@@ -70,7 +76,7 @@ set $ws10 "10"
 set $mode_resize  RESIZE  h/l narrower/wider · k/j shorter/taller · shift ×5 · esc done
 set $mode_gaps    GAPS  k/j inner +/- · l/h outer +/- · 0 reset · shift+0 none · esc done
 set $mode_open    OPEN  t term · b browser · f files · F file GUI · e editor · m monitor · g gpu · c claude · d dashboard · s settings · a audio · n network · v cava · V vpn · i fetch
-set $mode_system  SYSTEM  l lock · e log out · shift+r reboot · shift+s power off · esc cancel
+set $mode_system  SYSTEM  l lock · e log out · m main key super/alt · shift+r reboot · shift+s power off · esc cancel
 
 
 # ── 2. Look ──────────────────────────────────────────────────────────────────────────
@@ -352,8 +358,10 @@ bindsym $mod+c                   exec --no-startup-id $bin/spark-clip
 bindsym --release Print          exec --no-startup-id $bin/spark-shot full
 #: Screenshots | Screenshot a region | print capture area select
 bindsym --release Shift+Print    exec --no-startup-id $bin/spark-shot region
+# Super, not $mod, also with MOD=alt: Alt+PrtSc is the kernel's SysRq chord, which takes
+# each key pressed while Alt is still held (Ubuntu's kernel.sysrq=176: B reboots at once).
 #: Screenshots | Screenshot the focused window | print capture
-bindsym --release $mod+Print     exec --no-startup-id $bin/spark-shot window
+bindsym --release Mod4+Print     exec --no-startup-id $bin/spark-shot window
 #: Screenshots | Yank a region to the clipboard | copy area
 bindsym --release $mod+y         exec --no-startup-id $bin/spark-shot region --clip
 #: Screenshots | Yank the window to the clipboard | copy
@@ -415,6 +423,12 @@ bindsym $mod+Shift+Escape        exec --no-startup-id $bin/spark-compositor off
 # i3 asks first instead, as GNOME does.
 #: Session | Power button: power off (asks first) | shutdown poweroff
 bindsym XF86PowerOff             exec --no-startup-id $bin/spark-power poweroff
+
+# ── Keys that only MOD=alt needs
+# mod-Mod1.conf while $mod is Alt (Super+Space kept for the input method, Super+Enter and
+# Super+Q made inert); mod-Mod4.conf, which binds nothing, while it is Super. i3 expands
+# $mod in the path.
+include mod-$mod.conf
 
 
 # ── 6. Modes ─────────────────────────────────────────────────────────────────────────
@@ -513,6 +527,8 @@ mode "$mode_system" {
     bindsym l                 exec --no-startup-id $bin/spark-lock; mode "default"
     #: System mode | Log out (asks first)
     bindsym e                 exec --no-startup-id $bin/spark-power logout; mode "default"
+    #: System mode | Main key: switch Super ↔ Alt (MOD in spark.conf, applied at once) | modifier mod super alt windows meta toggle
+    bindsym m                 exec --no-startup-id $bin/spark-input mod-toggle; mode "default"
     #: System mode | Reboot (asks first) | restart
     bindsym Shift+r           exec --no-startup-id $bin/spark-power reboot; mode "default"
     #: System mode | Power off (asks first) | shutdown

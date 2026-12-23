@@ -179,6 +179,13 @@ step_xrdb() {
       xrdb -nocpp -merge "$f" || say "xrdb could not merge $f"
     fi
   done
+  # The main modifier (MOD): i3 has just loaded its config with the resources it found, so
+  # when MOD changed since (or a plain-i3 login had none), it loads it once more. The reload
+  # comes back here through the watcher, which then finds nothing to change.
+  if spark_mod_apply; then
+    say "MOD=$(spark_mod): i3's modifier changed; reloading i3"
+    timeout 10 i3-msg reload >/dev/null 2>&1 || say "i3-msg reload failed"
+  fi
   return 0
 }
 
@@ -418,7 +425,7 @@ step_welcome() {
     spark_theme_load "$THEME" 2>/dev/null
     acc=${T_accent:-#bb9af7}
     for k in 'Super+/|every shortcut, searchable' 'Super+;|the command palette (like :)' 'Super+Enter|a terminal'; do
-      body+=$(printf "<span foreground='%s'><b>%-13s</b></span>%s" "$acc" "${k%%|*}" "${k#*|}")$'\n'
+      body+=$(printf "<span foreground='%s'><b>%-13s</b></span>%s" "$acc" "$(spark_keys "${k%%|*}")" "${k#*|}")$'\n'
     done
     if notify-send -a spark-desktop -u normal -t 15000 -c x-spark.plain \
         "Welcome to Spark i3" "${body%$'\n'}"; then

@@ -293,7 +293,7 @@ force_kill() {
     return 1
   fi
   if [ "$pid" -le 1 ] || [ "$owner" != "$(id -u)" ] || [[ "$SESSION_PROCS" == *" $name "* ]] || ancestor_of_self "$pid"; then
-    spark_notify -i dialog-warning "Refusing to kill $(esc "$name")" "PID $pid is part of the session or not yours. Super+Q closes the window politely."
+    spark_notify -i dialog-warning "Refusing to kill $(esc "$name")" "PID $pid is part of the session or not yours. $(spark_keys Super+Q) closes the window politely."
     spark_log "force-kill refused: pid $pid ($name)"
     return 1
   fi

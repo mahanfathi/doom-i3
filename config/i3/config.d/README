@@ -17,6 +17,8 @@ What an override can do
     focus_follows_mouse, client.* colours, and so on.
   - Add key bindings, modes, for_window rules and assign rules.
   - Use the main config's variables: $mod, $alt, $bin, $ws1 ... $ws10.
+    $mod is Super and $alt Alt, or the other way round with MOD=alt in
+    spark.conf, so a binding written with $mod follows that setting.
 
 Refer to workspaces by number ("workspace number 3", "assign [...] → number 3"),
 never by name: with WS_ICONS=on (spark.conf) a workspace's name also carries the

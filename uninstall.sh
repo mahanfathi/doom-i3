@@ -107,10 +107,12 @@ uninstall_one() {  # uninstall_one REL → remove our link at ~/REL, then restor
 }
 
 confirm_in_session() {  # removing the links under a running Spark i3 is allowed, but say so
-  local reply=""
+  local reply="" reload
   [ "${SPARK_SESSION:-}" = 1 ] || [ "${XDG_CURRENT_DESKTOP:-}" = i3 ] || return 0
+  # the key as MOD (spark.conf) has it; the subshell keeps lib/spark.sh out of this script
+  reload=$( { load_settings && spark_keys Super+Shift+C; } 2>/dev/null ) || reload=""
   warn "you are inside the Spark i3 session"
-  more "It keeps running, but its next reload (Super+Shift+C) loads whatever i3 config is"
+  more "It keeps running, but its next reload (${reload:-Super+Shift+C}) loads whatever i3 config is"
   more "left: your old one, or i3's stock config. Logging out to GNOME first is smoother."
   if dry || [ "$ASSUME_YES" = 1 ]; then return 0; fi
   [ -t 0 ] || die "no terminal to confirm on; re-run with -y to go ahead"

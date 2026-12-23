@@ -53,7 +53,7 @@ apply() {  # apply set|swap KEY → mark the focused window KEY, or swap it with
     set) i3-msg -q "mark --add $key" >/dev/null 2>&1 ;;
     swap)
       if ! i3-msg -q "swap container with mark $key" >/dev/null 2>&1; then
-        spark_notify -u low -i bookmark-new "No mark $key" "Super+M then $key marks a window first."
+        spark_notify -u low -i bookmark-new "No mark $key" "$(spark_keys Super+M) then $key marks a window first."
       fi ;;
   esac
   return 0
@@ -94,7 +94,7 @@ goto() {
   if [ ${#marks[@]} -eq 0 ]; then
     # Still take the keyboard, like vim's 'a with no mark a: the letter typed next must not
     # land in the focused window. Any letter or digit closes the empty menu, as Esc does.
-    spark_notify -u low -i bookmark-new "No marks yet" "Super+M then a letter marks the focused window."
+    spark_notify -u low -i bookmark-new "No marks yet" "$(spark_keys Super+M) then a letter marks the focused window."
     local theme_args=() menu
     for menu in "$HOME/.config/rofi/menu.rasi" "$SPARK/config/rofi/menu.rasi"; do
       if [ -r "$menu" ]; then theme_args=(-theme "$menu"); break; fi
@@ -105,7 +105,7 @@ goto() {
         -kb-mode-next '' -kb-mode-previous '' \
         -kb-cancel "Escape,Control+g,Control+bracketleft,$(printf '%s,' {a..z} {0..9} | sed 's/,$//')" \
         -theme-str 'window { width: 640px; } textbox-prompt-icon { content: "󰃀"; }' \
-        -mesg "<b>Super+M</b> then a letter marks a window  ·  <b>esc</b> closes" >/dev/null 2>&1
+        -mesg "<b>$(spark_keys Super+M)</b> then a letter marks a window  ·  <b>esc</b> closes" >/dev/null 2>&1
     return 0
   fi
 

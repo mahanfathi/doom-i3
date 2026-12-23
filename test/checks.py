@@ -16,6 +16,10 @@ usage: test/checks.py COMMAND [ARGS...]
   i3-includes CONFIG              every i3 `include` resolves, and theme.conf is included
   keymap CONFIG TABLE             the i3 bindings match the canonical keymap in TABLE
                                   (test/fixtures/keymap.txt; format described there)
+  i3-dupes CONFIG REPO MOD        no key is bound twice in one mode once MOD (super or alt)
+                                  gives $mod and $alt their modifiers (REPO's sparklib)
+  mod-keys REPO                   bash spark_keys and sparklib.keys agree on key texts for
+                                  both MOD values (MOD=super leaves every text as it is)
   theme-keys FILE...              each theme defines every key of DESIGN.md sections 6 and
                                   17.4 (colours as #rrggbb; wallpaper, if set, absolute)
   conf-agree REPO                 lib/spark.sh and lib/sparklib.py read spark.conf alike
@@ -420,7 +424,9 @@ class I3Config:
 
     MODE_RE = re.compile(r'^mode\s+(?:--pango_markup\s+)?("(?:[^"\\]|\\.)*"|\S+)\s*\{$')
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, resources: dict[str, str] | None = None):
+        # X resources for set_from_resource (spark.mod, ...); the rest fall back to their default
+        self.resources = resources or {}
         self.vars: dict[str, str] = {}
         self.bindings: list[dict] = []
         self.lines: list[str] = []
@@ -454,12 +460,16 @@ class I3Config:
             self.problems.append(f"cannot read {path}: {exc.strerror}")
             return
         # i3 collects a file's `set` lines before expanding the rest of it.
-        # set_from_resource falls back to its default here (no Xresources in a check).
+        # set_from_resource falls back to its default here (no Xresources in a check),
+        # unless the check gives the resource a value.
         for _, line in lines:
-            m = re.match(r"^\s*set\s+(\$\S+)\s+(.*?)\s*$", line) or \
-                re.match(r"^\s*set_from_resource\s+(\$\S+)\s+\S+\s*(.*?)\s*$", line)
+            m = re.match(r"^\s*set\s+(\$\S+)\s+(.*?)\s*$", line)
             if m:
                 self.vars[m.group(1)] = expand_vars(m.group(2), self.vars)
+                continue
+            m = re.match(r"^\s*set_from_resource\s+(\$\S+)\s+(\S+)\s*(.*?)\s*$", line)
+            if m:
+                self.vars[m.group(1)] = expand_vars(self.resources.get(m.group(2), m.group(3)), self.vars)
         mode = "default"
         for no, line in lines:
             s = line.strip()
@@ -586,6 +596,83 @@ def cmd_keymap(config: str, table: str) -> list[str]:
     return problems
 
 
+def _sparklib(repo: str):
+    """REPO's lib/sparklib.py, imported with SPARK_HOME=REPO (it reads spark.conf from there)."""
+    os.environ["SPARK_HOME"] = repo
+    sys.path.insert(0, os.path.join(repo, "lib"))
+    import sparklib  # noqa: E402  (needs SPARK_HOME set first)
+    return sparklib
+
+
+def cmd_i3_dupes(config: str, repo: str, which: str) -> list[str]:
+    """Keys bound twice once MOD gives $mod and $alt their modifiers (the X resources
+    spark.mod and spark.alt, as spark_mod_apply merges them): the same mode, kind (bindsym or
+    bindcode), key and press or release. i3 keeps the first and shows a "Duplicate
+    keybinding" error; `i3 -C` cannot see this case, since it never reads X resources."""
+    lib = _sparklib(repo)
+    if which not in lib.MOD_I3:
+        return [f"MOD must be one of {', '.join(lib.MOD_I3)}, not {which!r}"]
+    cfg = I3Config(config, lib.mod_resources(which))
+    problems = list(cfg.problems)
+    want = dict(zip(("$mod", "$alt"), lib.MOD_I3[which]))
+    for name, value in want.items():
+        if cfg.vars.get(name) != value:
+            problems.append(f"MOD={which}: {name} is {cfg.vars.get(name)!r}, want {value!r}")
+    seen: dict[tuple, dict] = {}
+    for b in cfg.bindings:
+        slot = (b["mode"], b["kind"], b["key"], b["release"])
+        if slot in seen:
+            problems.append(f"MOD={which}: {b['raw']} ({b['where']}) is already bound at "
+                            f"{seen[slot]['where']}" + ("" if b["mode"] == "default" else f" (mode {b['mode'][:12]}…)"))
+        else:
+            seen[slot] = b
+    print(f"note: MOD={which}: {len(cfg.bindings)} bindings in {len(cfg.files)} file(s): "
+          f"{', '.join(os.path.basename(f) for f in cfg.files)}")
+    return problems
+
+
+def cmd_mod_keys(repo: str) -> list[str]:
+    """bash spark_keys (lib/spark.sh) and sparklib.keys agree on texts that name keys the
+    way the desktop shows them, for MOD=super and MOD=alt; super leaves every text as it is,
+    and alt swaps Super and Alt only in key combinations that name Super, except Super+PrtSc
+    (Alt+PrtSc is the kernel's SysRq chord)."""
+    lib = _sparklib(repo)
+    texts = ["Super+/", "Super+;", "Super+Enter", "Super+Alt+N", "Super+Ctrl+N", "Super+Shift+R",
+             "Super+O \u25b8 Shift+V", "Super+X \u25b8 Shift+S", "Super+`", "Super+\\", "Super+'",
+             "Escape,Control+g,Control+bracketleft,Super+slash",
+             "Escape,Control+g,Control+bracketleft,Super+semicolon,Super+colon",
+             "<b>Super+M</b> then a letter marks a window  \u00b7  <b>esc</b> closes",
+             "PID 9 is not yours. Super+Q closes the window politely.", "Ctrl+Super+X",
+             "Alt+B moves a word back", "Alt+Shift+F", "Ctrl+Alt+Del", "Shift+PrtSc", "Super",
+             "XSuper+Y", "a+Super+b", "Super+1\u20260", "(Super+c).", "",
+             "Super+PrtSc", "Super+Shift+PrtSc", "PrtSc, Super+PrtSc or Super+Y"]
+    want_alt = {"Super+Alt+N": "Alt+Super+N", "Super+Ctrl+N": "Alt+Ctrl+N", "Super+/": "Alt+/",
+                "Ctrl+Super+X": "Ctrl+Alt+X", "Alt+B moves a word back": "Alt+B moves a word back",
+                "Ctrl+Alt+Del": "Ctrl+Alt+Del", "Super": "Super", "XSuper+Y": "XSuper+Y",
+                "Escape,Control+g,Control+bracketleft,Super+slash":
+                    "Escape,Control+g,Control+bracketleft,Alt+slash",
+                "Super+PrtSc": "Super+PrtSc", "Super+Shift+PrtSc": "Super+Shift+PrtSc",
+                "PrtSc, Super+PrtSc or Super+Y": "PrtSc, Super+PrtSc or Alt+Y"}
+    script = ('. "$SPARK_HOME/lib/spark.sh"; MOD="$1"; shift; '
+              'for t in "$@"; do spark_keys "$t"; printf "\\0"; done')
+    problems = []
+    for which in ("super", "alt"):
+        res = subprocess.run(["bash", "-c", script, "mod-keys", which, *texts], capture_output=True,
+                             env={**os.environ, "SPARK_HOME": repo}, check=False)
+        in_bash = res.stdout.decode().split("\0")[:-1]
+        if res.returncode != 0 or len(in_bash) != len(texts):
+            return [f"MOD={which}: spark_keys failed: {res.stderr.decode(errors='replace').strip()[:100]}"]
+        for text, sh in zip(texts, in_bash):
+            py = lib.keys(text, which)
+            if py != sh:
+                problems.append(f"MOD={which}: {text!r}: bash gives {sh!r}, python {py!r}")
+            elif which == "super" and py != text:
+                problems.append(f"MOD=super changed {text!r} to {py!r}")
+            elif which == "alt" and text in want_alt and py != want_alt[text]:
+                problems.append(f"MOD=alt: {text!r} gives {py!r}, want {want_alt[text]!r}")
+    return problems
+
+
 # --------------------------------------------------------------------------- themes / conf
 
 # DESIGN.md section 6, plus the string keys gtk_theme and icon_theme of section 17.4
@@ -645,6 +732,8 @@ COMMANDS = {
     "rofi-colors": (2, lambda a: cmd_rofi_colors(a[0], a[1])),
     "i3-includes": (1, lambda a: cmd_i3_includes(a[0])),
     "keymap": (2, lambda a: cmd_keymap(a[0], a[1])),
+    "i3-dupes": (3, lambda a: cmd_i3_dupes(a[0], a[1], a[2])),
+    "mod-keys": (1, lambda a: cmd_mod_keys(a[0])),
     "theme-keys": (1, lambda a: cmd_theme_keys(a)),
     "conf-agree": (1, lambda a: cmd_conf_agree(a[0])),
 }

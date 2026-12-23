@@ -46,7 +46,8 @@ class Row(NamedTuple):
     id: str              # stable id, passed back by rofi as ROFI_INFO and kept in the history
     title: str           # "Category: what it does"
     icon: str            # freedesktop icon name (Papirus-Dark, then hicolor)
-    hint: str            # its keybinding, in the cheatsheet's notation ("" if none)
+    hint: str            # its keybinding, in the cheatsheet's notation ("" if none), written
+                         # for MOD=super: render() and --list show it through sparklib.keys
     argv: tuple          # command to run once rofi has closed
     state: str = ""      # current state of a toggle ("on", "off", ...)
     meta: str = ""       # extra search words (matched, never shown)
@@ -96,6 +97,7 @@ def toggle_states(conf: dict[str, str]) -> dict[str, str]:
         "animations": _on_off(conf.get("ANIMATIONS", "on") != "off"),
         "wsicons": _on_off(conf.get("WS_ICONS", "on") == "on"),
         "caps": {"esc-ctrl": "on", "off": "off"}.get(caps, caps),
+        "mod": sparklib.mod(),   # the main key: super or alt (spark-input mod-toggle)
         "center": _on_off(centre),
         "zen": _on_off(zen is not None and zen not in ("off", "0", "false")),
     }
@@ -161,6 +163,8 @@ def all_rows() -> list[Row]:
             "motion picom open close slide fly zoom effects"),
         Row("toggle.caps", "Toggle: Caps Lock as Esc/Ctrl", "preferences-desktop-keyboard", "",
             tool("spark-input", "caps-toggle"), st["caps"], "capslock escape control keyboard"),
+        Row("toggle.mod", "Toggle: Main key (Super \u2194 Alt)", "preferences-desktop-keyboard", "Super+X \u25b8 M",
+            tool("spark-input", "mod-toggle"), st["mod"], "modifier mod super alt windows meta key keyboard"),
         Row("toggle.center", "Toggle: Centre a lone window", "workspace-switcher-top-left", "Super+\\",
             tool("spark-autotile", "--toggle-center"), st["center"], "ultrawide center gaps"),
         Row("toggle.dnd", "Toggle: Do not disturb", "preferences-desktop-notification-bell", "Super+Alt+N",
@@ -353,7 +357,7 @@ def glyph_icon(row_id: str, colour: str) -> str | None:
 # ---- rofi script mode --------------------------------------------------------------------
 
 STATE_W = 6    # "(off)" fits; wider states are rare and only cost a little ranking
-HINT_W = 18    # "Super+X ▸ Shift+S" fits
+HINT_W = 18    # "Super+X ▸ Shift+S" fits (with MOD=alt "Alt+X ▸ Shift+S" does too)
 # The toggle state and the key hint are secondary: the same colour as the title, in the
 # font's light weight. rofi 1.7.5 matches what you type against the raw row, markup
 # included, so this tag must hold no digit or i3 word: with alpha="72%" in every row,
@@ -373,7 +377,7 @@ def render(row: Row) -> str:
     state = f"({row.state})" if row.state else ""
     text = (sparklib.pango(row.title)
             + f' {SOFT}{sparklib.pango(state).ljust(STATE_W)}</span>'
-            + f'\t{SOFT}{sparklib.pango(row.hint).ljust(HINT_W)}</span>')
+            + f'\t{SOFT}{sparklib.pango(sparklib.keys(row.hint)).ljust(HINT_W)}</span>')
     icon = row.icon
     if not icon.startswith("/"):   # theme rows keep their preview card
         icon = glyph_icon(row.id, _ICON_COLOUR[0] if _ICON_COLOUR else "") or icon
@@ -648,10 +652,10 @@ def open_palette() -> int:
         return 1
     # Plain words, in any order (rofi matches the raw row, markup included: fuzzy matching
     # would let a typed i3 command hit some row and run it instead). Super+; again closes
-    # the palette, like the key that opened it, instead of typing a ";".
+    # the palette, like the key that opened it, instead of typing a ";" (Alt+; with MOD=alt).
     args = ["rofi", "-show", "palette", "-modes", f"palette:{shlex.quote(SELF)}",
             "-matching", "normal", "-tokenize",
-            "-kb-cancel", "Escape,Control+g,Control+bracketleft,Super+semicolon,Super+colon"]
+            "-kb-cancel", sparklib.keys("Escape,Control+g,Control+bracketleft,Super+semicolon,Super+colon")]
     theme = rofi_theme("palette")
     if theme:
         args += ["-theme", theme]
@@ -667,12 +671,12 @@ def main(argv: list[str]) -> int:
         return open_palette()
     cmd = argv[0]
     if cmd in ("-h", "--help", "help"):
-        print(__doc__.strip())
+        print(sparklib.keys(__doc__.strip()))   # its keys as for MOD
         return 0
     if cmd == "--list":
         for r in ordered(all_rows()):
             state = f" ({r.state})" if r.state else ""
-            print(f"{r.title}{state}\t{r.hint}\t{shlex.join(r.argv)}")
+            print(f"{r.title}{state}\t{sparklib.keys(r.hint)}\t{shlex.join(r.argv)}")
         return 0
     if cmd == "--i3" and len(argv) > 1:
         return run_i3(" ".join(argv[1:]))
@@ -680,7 +684,7 @@ def main(argv: list[str]) -> int:
         return set_lock_style(argv[1])
     if cmd == "--from-image" and len(argv) <= 2:
         return from_image(argv[1] if len(argv) == 2 else None)
-    print(__doc__.strip(), file=sys.stderr)
+    print(sparklib.keys(__doc__.strip()), file=sys.stderr)
     return 2
 
 

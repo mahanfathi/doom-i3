@@ -75,11 +75,15 @@ if [ -d /usr/share/icons/Yaru/cursors ]; then
   slog "set XCURSOR_THEME=Yaru XCURSOR_SIZE=24"
 fi
 
-# X resources before i3 starts: i3 reads Xft.dpi and the cursor theme only at start-up.
+# X resources before i3 starts: i3 reads Xft.dpi and the cursor theme only at start-up, and
+# its main modifier (MOD in spark.conf: the resources spark.mod and spark.alt) whenever it
+# loads its config.
 if [ -n "${DISPLAY:-}" ] && have xrdb; then
   for f in "$SPARK/config/xresources/Xresources" "$SPARK/config/xresources/colors"; do
     [ -r "$f" ] && { quiet xrdb -nocpp -merge "$f" || slog "xrdb could not merge $f"; }
   done
+  spark_mod_apply
+  slog "main modifier: MOD=$(spark_mod) (X resources spark.mod, spark.alt)"
 fi
 
 # Per-login state from an earlier session (the user runtime dir outlives logouts when an

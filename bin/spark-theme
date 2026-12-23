@@ -492,7 +492,7 @@ def apply(name: str) -> int:
     reload_tmux()                         # a running tmux, on any display (vims follow alone)
     if not reload_desktop():
         print(f"spark-theme: {name} is set; i3 does not run this display, so it shows at the "
-              "next Spark i3 login (or Super+Shift+R there)")
+              f"next Spark i3 login (or {sparklib.keys('Super+Shift+R')} there)")
         sparklib.log(f"theme set: {name} (not on an i3 display: nothing reloaded)")
         return 0
     sparklib.notify(f"Theme: {theme.get('name', name)}", "Colours updated across the desktop.",

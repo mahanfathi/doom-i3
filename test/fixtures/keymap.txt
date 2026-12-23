@@ -17,7 +17,7 @@
 @set :: $mode_resize :: RESIZE  h/l narrower/wider · k/j shorter/taller · shift ×5 · esc done
 @set :: $mode_gaps :: GAPS  k/j inner +/- · l/h outer +/- · 0 reset · shift+0 none · esc done
 @set :: $mode_open :: OPEN  t term · b browser · f files · F file GUI · e editor · m monitor · g gpu · c claude · d dashboard · s settings · a audio · n network · v cava · V vpn · i fetch
-@set :: $mode_system :: SYSTEM  l lock · e log out · shift+r reboot · shift+s power off · esc cancel
+@set :: $mode_system :: SYSTEM  l lock · e log out · m main key super/alt · shift+r reboot · shift+s power off · esc cancel
 @line :: floating_modifier $mod
 @line :: tiling_drag modifier titlebar
 
@@ -125,10 +125,11 @@ default :: $mod+Shift+minus ~ $mod+underscore :: move scratchpad
 # --- Clipboard
 default :: $mod+c :: exec --no-startup-id $bin/spark-clip
 
-# --- Screenshots (screenshot keys use bindsym --release)
+# --- Screenshots (screenshot keys use bindsym --release; the window one is Super's whatever
+# MOD says, since Alt+PrtSc is the kernel's SysRq chord)
 default :: Print :: exec --no-startup-id $bin/spark-shot full :: release
 default :: Shift+Print :: exec --no-startup-id $bin/spark-shot region :: release
-default :: $mod+Print :: exec --no-startup-id $bin/spark-shot window :: release
+default :: Mod4+Print :: exec --no-startup-id $bin/spark-shot window :: release
 default :: $mod+y :: exec --no-startup-id $bin/spark-shot region --clip :: release
 default :: $mod+Shift+y :: exec --no-startup-id $bin/spark-shot window --clip :: release
 
@@ -201,6 +202,7 @@ $mode_open :: Escape | Return | Ctrl+bracketleft :: mode "default"
 # --- System mode (spark-power asks before log out, reboot and power off)
 $mode_system :: l :: exec --no-startup-id $bin/spark-lock; mode "default"
 $mode_system :: e :: exec --no-startup-id $bin/spark-power logout; mode "default"
+$mode_system :: m :: exec --no-startup-id $bin/spark-input mod-toggle; mode "default"
 $mode_system :: Shift+r :: exec --no-startup-id $bin/spark-power reboot; mode "default"
 $mode_system :: Shift+s :: exec --no-startup-id $bin/spark-power poweroff; mode "default"
 $mode_system :: Escape | Return | Ctrl+bracketleft :: mode "default"

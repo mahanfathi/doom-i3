@@ -12,6 +12,7 @@ test/run.sh --scenario-only    # ~3 min: the key walk with screenshots
 test/run.sh --rebuild          # rebuild the image (after test/Dockerfile or the package list changes)
 test/run.sh --shell            # a shell in the same container setup, for poking around
 test/run.sh --keep             # keep the temporary repo copy for inspection
+test/run.sh --mod alt          # the scenario walks the keymap with MOD=alt (SPARK_TEST_MOD=alt)
 ```
 
 Exit status: `0` all passed, `1` lint failures, `2` scenario failures, `3` both,
@@ -69,6 +70,7 @@ trees still give useful results.
 | i3 | `i3 -C`; every `include` resolves and `theme.conf` is included |
 | keymap | the i3 config against DESIGN.md section 7, binding by binding (`test/fixtures/keymap.txt`) |
 | keys | `spark-keys --print` for every page; median time of `--print all` under 150 ms; no crash on odd i3/tmux configs (`test/fixtures/*-odd.conf`) or with neither file |
+| mod | `MOD=alt` (DESIGN.md section 19), on a copy whose spark.conf says so: bash and python read MOD alike and an unknown value means super (logged); `spark_keys` and `sparklib.keys` agree, and super changes no text; `i3 -C` on the config as i3 loads it with Alt (`i3 -C` never reads X resources); no key bound twice in one mode with super or alt (`checks.py i3-dupes`); the cheatsheet, palette and `-h` texts say Alt (rofi's own `Super+1…0` and the window screenshot's `Super+PrtSc` stay); exactly the three app keys i3 then takes are marked "taken by i3" (none with super); the rofi close keys spark-keys and spark-palette pass are Alt's; spark-mark's notifications and footer, spark-launch's force-kill notice and spark-theme's message say Alt (stand-ins record them). On Xvfb: `spark_mod_apply` merges `spark.mod`/`spark.alt` once; a real i3 with the real config loads Alt (with `Mod4+Print`, no Alt+PrtSc chord), then Super after MOD=super and a reload; rofi takes the Alt close keys. The toggle (section 19.5): `spark-input mod` without a display prints, saves (keeping spark.conf's comment column) and toggles MOD, names the reload key that still runs and refuses a bad value; the palette's "Toggle: Main key" row and the cheatsheet's System-mode `m` row show the right key and state for super and alt |
 | display | `spark-display status` on captured `xrandr` output (`test/fixtures/xrandr-*.txt`) |
 | spec | the small files (desktop entry, session wrapper, systemd target, portals, mimeapps, xsettingsd, Xresources) contain the lines DESIGN.md sections 13 and 15 require (xsettingsd's GTK and icon themes are the theme's Yaru variant) |
 | install | `install.sh --no-fonts --no-wallpaper` in a scratch HOME: links point into the repo (`~/.config/cava` included), the user's old config is backed up, `~/.vimrc` is linked (there was none) and the user's `~/.tmux.conf` gets exactly one theme line, a second run backs up nothing and adds no second line, `uninstall.sh` restores it all (the `~/.tmux.conf`, which has a Latin-1 byte and no final newline, byte for byte: `cmp`); a `~/.tmux.conf` linking to nothing is left alone by both scripts |
@@ -101,8 +103,22 @@ launcher with its image panel) → `Super+r` resize mode → `Super+o` open mode
 `spark-showcase` (open, open again, close) → the power menu → `Super+Shift+w` wallpaper
 picker → the theme picker (`Esc` changes nothing) → `Super+c` clipboard (after `copyq add`)
 → `spark-theme apply spark` (bar redrawn, picom still v13) → `Super+z` zen and back →
-`Super+x` system mode → `Super+Shift+x` lock (i3lock-color, or i3lock without the vendored
+`Super+x` system mode → `Super+x`, `m` switches the main key to the other one, and that key's `x`, `m` switches back → `Super+Shift+x` lock (i3lock-color, or i3lock without the vendored
 build), then `pkill -x 'i3lock(-color)?'`.
+
+With `SPARK_TEST_MOD=alt` (or `run.sh --mod alt`) the scenario first sets `MOD=alt` in the
+copy's spark.conf, then presses Alt wherever the walk above presses Super, and adds six
+checks: spark-session merged the X resources before i3 started (its spark.log line; i3
+loaded Mod1 bindings and `config/i3/mod-Mod1.conf`), spark-autostart then had no reload to
+do, the welcome card says `Alt+/`, `Alt+;` and `Alt+Enter`, `Super+Return` in a terminal
+neither runs the typed command nor opens a terminal, `Alt+;` closes the palette, and
+`Super+PrtSc` takes a window screenshot (it stays Super's: `Alt+PrtSc` is the kernel's SysRq
+chord). Without it the walk is exactly as above.
+
+Both parts pin `MOD` in the repo copy, whose spark.conf is copied from yours: lint sets it to
+`super` (its MOD=alt checks make their own copy, and an `INFO` line says when it had to),
+the scenario to `SPARK_TEST_MOD` (`super` unless set). So `MOD=alt` in your spark.conf does
+not change a default run.
 
 Each verdict comes from real state, not the screenshot: i3's tree, binding state and
 workspace rects, visible X windows (`xdotool search`), processes, the session bus and

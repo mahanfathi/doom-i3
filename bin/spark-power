@@ -16,8 +16,8 @@ SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
 . "$SPARK/lib/spark.sh"
 set -u -o pipefail
 
-usage() {
-  sed -n '2,13s/^# \{0,1\}//p' "$0"
+usage() {  # the header above, its keys as for MOD
+  sed -n '2,13s/^# \{0,1\}//p' "$0" | spark_keys
 }
 
 rasi() {  # rasi NAME... → the first NAME.rasi found in ~/.config/rofi, else in the repo

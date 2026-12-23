@@ -55,6 +55,7 @@ DEFAULTS: dict[str, str] = {
     "LOCK_STYLE": "wallpaper",
     "WS_ICONS": "on",
     "WALLPAPER_STYLE": "theme",
+    "MOD": "super",
 }
 
 _ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
@@ -126,6 +127,62 @@ def conf_set(key: str, value: str) -> None:
     # write in place (keeps the inode and any symlink pointing at it)
     with open(path, "w") as fh:
         fh.write("\n".join(out) + "\n")
+
+
+# --- the main modifier: MOD=super | alt ---------------------------------------------------
+# MOD (spark.conf) picks the key that drives the desktop. i3 takes it from two X resources
+# (config/i3/config: `set_from_resource $mod spark.mod Mod4`, $alt alike), which bash
+# spark_mod_apply merges at login and after each reload. Text that names keys is written
+# for MOD=super ("Super+/", "Super+Alt+N"); keys() turns it into what to press.
+MOD_KEYS = {"super": ("Super", "Alt"), "alt": ("Alt", "Super")}   # key names of $mod, $alt
+MOD_I3 = {"super": ("Mod4", "Mod1"), "alt": ("Mod1", "Mod4")}     # i3's modifiers for $mod, $alt
+MOD_RESOURCES = ("spark.mod", "spark.alt")                        # the X resources i3 reads them from
+_KEY_RUN = re.compile(r"(?<![A-Za-z])((?:(?:Super|Alt|Ctrl|Control|Shift)\+)+)")
+_MOD_CACHE: dict[int, str] = {}
+
+
+def mod(conf: dict[str, str] | None = None) -> str:
+    """MOD from spark.conf (or CONF): "super" or "alt", in any case; anything else means
+    super, as bash spark_mod has it (spark_mod_apply logs such a value)."""
+    if conf is None:
+        try:
+            stamp = (SPARK / "spark.conf").stat().st_mtime_ns
+        except OSError:
+            stamp = 0
+        if stamp not in _MOD_CACHE:
+            _MOD_CACHE.clear()
+            _MOD_CACHE[stamp] = mod(load_conf())
+        return _MOD_CACHE[stamp]
+    value = (conf.get("MOD") or "").strip().lower()
+    return value if value in MOD_KEYS else "super"
+
+
+def mod_names(which: str | None = None) -> tuple[str, str]:
+    """Key names of i3's $mod and $alt: ("Super", "Alt"), or ("Alt", "Super") with MOD=alt."""
+    return MOD_KEYS[which or mod()]
+
+
+def mod_resources(which: str | None = None) -> dict[str, str]:
+    """The X resources the i3 config reads $mod and $alt from, with their values for MOD."""
+    return dict(zip(MOD_RESOURCES, MOD_I3[which or mod()]))
+
+
+def keys(text: str, which: str | None = None) -> str:
+    """TEXT with the keys to press for MOD. TEXT names keys as for MOD=super ("Super+/",
+    "Super+Alt+N"); with MOD=alt, Super and Alt trade places in every key combination that
+    names Super ("Alt+/", "Alt+Super+N"). A combination without Super (an app's own Alt+B,
+    tmux's M-h) stays as it is, and so does Super+PrtSc: the window screenshot keeps Super,
+    since Alt+PrtSc is the kernel's SysRq chord. Bash spark_keys does the same."""
+    if (which or mod()) != "alt":
+        return text
+
+    def swap(m: re.Match) -> str:
+        names = m.group(1)[:-1].split("+")
+        if "Super" not in names or m.string.startswith("PrtSc", m.end()):
+            return m.group(1)
+        return "+".join({"Super": "Alt", "Alt": "Super"}.get(n, n) for n in names) + "+"
+
+    return _KEY_RUN.sub(swap, text)
 
 
 def theme_names() -> list[str]:

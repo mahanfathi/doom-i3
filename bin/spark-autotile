@@ -462,12 +462,12 @@ def toggle_center() -> int:
 
 def main(argv: list[str]) -> int:
     if argv and argv[0] in ("-h", "--help", "help"):
-        print(__doc__.strip())
+        print(sparklib.keys(__doc__.strip()))   # its keys as for MOD
         return 0
     if argv == ["--toggle-center"]:
         return toggle_center()
     if argv:
-        print(__doc__.strip(), file=sys.stderr)
+        print(sparklib.keys(__doc__.strip()), file=sys.stderr)
         return 2
     try:
         return run_daemon()

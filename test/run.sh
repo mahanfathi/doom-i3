@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # test/run.sh: run the spark-desktop test harness in Docker (host side).
 #
-# usage: test/run.sh [-o OUTDIR] [--lint-only|--scenario-only] [--rebuild] [--keep] [--shell]
+# usage: test/run.sh [-o OUTDIR] [--lint-only|--scenario-only] [--rebuild] [--keep] [--shell] [--mod MOD]
 #   -o OUTDIR         results directory (default: a new directory from mktemp -d)
 #   --lint-only       run only test/lint.sh
 #   --scenario-only   run only test/scenario.sh
 #   --rebuild         rebuild the spark-desktop-test image first
 #   --keep            keep the temporary repo copy (its path is printed)
 #   --shell           open an interactive shell in the container instead (debugging)
+#   --mod MOD         the scenario walks the keymap with MOD=super (default) or alt
+#                     (the same as SPARK_TEST_MOD=MOD; lint checks both anyway)
 #
 # Everything runs on a temporary copy of the repo (without .git, backups/ and generated
 # wallpapers), so this checkout is never modified. The container sees exactly three
@@ -21,7 +23,7 @@ IMAGE="${SPARK_TEST_IMAGE:-spark-desktop-test}"   # another tag: a derived image
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="" MODE=all REBUILD=0 KEEP=0 SHELL_MODE=0
 
-usage() { sed -n '4,10s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; }
+usage() { sed -n '4,12s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; }
 die() { printf 'run.sh: %s\n' "$*" >&2; exit 4; }
 warn() { printf 'run.sh: warning: %s\n' "$*" >&2; }
 
@@ -33,10 +35,15 @@ while [ $# -gt 0 ]; do
     --rebuild) REBUILD=1; shift ;;
     --keep) KEEP=1; shift ;;
     --shell) SHELL_MODE=1; shift ;;
+    --mod) [ $# -ge 2 ] || die "--mod needs super or alt"; export SPARK_TEST_MOD="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 4 ;;
   esac
 done
+case "${SPARK_TEST_MOD:-super}" in
+  super|alt) ;;
+  *) die "SPARK_TEST_MOD (--mod) must be super or alt, not '$SPARK_TEST_MOD'" ;;
+esac
 
 if [ -t 1 ]; then
   C_RED=$'\e[31m' C_GREEN=$'\e[32m' C_YELLOW=$'\e[33m' C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
@@ -148,7 +155,7 @@ container_args() {  # container_args NAME → DARGS = `docker run` arguments up 
   # to SPARK_HOST_UID:SPARK_HOST_GID.
   NAMES+=("$1")
   DARGS=(run --rm --init --name "$1" --network none --shm-size 512m --user 0:0
-         -e "SPARK_HOST_UID=$(id -u)" -e "SPARK_HOST_GID=$(id -g)"
+         -e "SPARK_HOST_UID=$(id -u)" -e "SPARK_HOST_GID=$(id -g)" -e SPARK_TEST_MOD
          -v "$T/repo:/home/tester/spark-desktop"
          -v "$T/fonts:/home/tester/.local/share/fonts:ro"
          -v "$OUT:/out")

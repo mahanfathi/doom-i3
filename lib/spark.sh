@@ -39,6 +39,7 @@ ANIMATIONS=on
 LOCK_STYLE=wallpaper
 WS_ICONS=on
 WALLPAPER_STYLE=theme
+MOD=super
 }
 
 spark_conf_load() {  # re-read spark.conf into the current shell
@@ -326,4 +327,79 @@ spark_term_fallback() {  # spark_term_fallback [spark_term options] [--] [CMD AR
   fi
   (cd -- "${cwd:-$HOME}" 2>/dev/null || cd -- "$HOME" || exit 1
    setsid -f "$alt" "${args[@]}" >/dev/null 2>&1 </dev/null)
+}
+
+# --- the main modifier: MOD=super | alt ----------------------------------------------------
+# MOD (spark.conf) picks the key that drives the desktop. i3 takes it from two X resources
+# (config/i3/config: `set_from_resource $mod spark.mod Mod4`, $alt alike), which
+# spark_mod_apply merges: spark-session before i3 starts, spark-autostart after each reload.
+# Text that names keys is written for MOD=super ("Super+/", "Super+Alt+N"); spark_keys turns
+# it into what to press. With MOD=alt, Super and Alt trade places in every key combination
+# that names Super ("Alt+/", "Alt+Super+N"); a combination without Super (an app's own
+# Alt+B, tmux's M-h) stays as it is, and so does Super+PrtSc: the window screenshot keeps
+# Super, since Alt+PrtSc is the kernel's SysRq chord. sparklib.keys does the same in Python.
+
+_spark_mod_word() {  # MOD as written, lower case, without surrounding blanks
+  local m="${MOD:-}"
+  m="${m,,}"
+  m="${m#"${m%%[![:space:]]*}"}"
+  printf '%s\n' "${m%"${m##*[![:space:]]}"}"
+}
+
+spark_mod() {  # spark_mod → super or alt (MOD from spark.conf, any case; anything else means super)
+  if [ "$(_spark_mod_word)" = alt ]; then printf 'alt\n'; else printf 'super\n'; fi
+}
+
+spark_keys() {  # spark_keys [TEXT] → TEXT with the keys to press for MOD (no newline added); no TEXT: filter stdin
+  local text out m lead run t names=()
+  local re='(^|[^A-Za-z])((Super|Alt|Ctrl|Control|Shift)\+)+'
+  if [ $# -eq 0 ]; then   # help texts: line by line (no key spans two lines)
+    if [ "$(spark_mod)" != alt ]; then cat; return 0; fi
+    while IFS= read -r text || [ -n "$text" ]; do printf '%s\n' "$(spark_keys "$text")"; done
+    return 0
+  fi
+  text="$1"
+  if [ "$(spark_mod)" != alt ]; then printf '%s' "$text"; return 0; fi
+  out=""
+  while [[ $text =~ $re ]]; do
+    m="${BASH_REMATCH[0]}" lead="${BASH_REMATCH[1]}"
+    run="${m#"$lead"}"                     # the modifiers: "Super+Alt+"
+    out+="${text%%"$m"*}$lead"
+    text="${text#*"$m"}"
+    if [[ "+$run" == *"+Super+"* && $text != PrtSc* ]]; then   # Super+PrtSc stays
+      IFS=+ read -r -a names <<<"${run%+}"
+      run=""
+      for t in "${names[@]}"; do
+        case "$t" in Super) t=Alt ;; Alt) t=Super ;; esac
+        run+="$t+"
+      done
+    fi
+    out+="$run"
+  done
+  printf '%s' "$out$text"
+}
+
+spark_mod_apply() {  # spark_mod_apply → MOD into i3's X resources; 0: they changed (reload i3), 1: they did not
+  # i3 reads spark.mod and spark.alt each time it loads its config: at start, on reload and
+  # on restart. Absent, it uses Mod4 and Mod1 (Super, Alt). Needs the X display.
+  local word want_mod=Mod4 want_alt=Mod1 have_mod have_alt
+  word=$(_spark_mod_word)
+  case "$word" in
+    super|alt|'') ;;
+    *) spark_log "MOD='$MOD' is not super or alt; using super" ;;
+  esac
+  [ "$(spark_mod)" = alt ] && want_mod=Mod1 want_alt=Mod4
+  [ -n "${DISPLAY:-}" ] && have xrdb || return 1
+  read -r have_mod have_alt < <(xrdb -query 2>/dev/null | awk -F':[ \t]*' '
+    $1 == "spark.mod" { m = $2 } $1 == "spark.alt" { a = $2 }
+    END { print (m == "" ? "-" : m), (a == "" ? "-" : a) }')
+  [ "${have_mod:--}" = "$want_mod" ] && [ "${have_alt:--}" = "$want_alt" ] && return 1
+  if ! printf 'spark.mod: %s\nspark.alt: %s\n' "$want_mod" "$want_alt" | xrdb -nocpp -merge; then
+    spark_log "MOD=$(spark_mod): xrdb could not merge spark.mod and spark.alt"
+    return 1
+  fi
+  spark_log "MOD=$(spark_mod): i3's \$mod is $want_mod and \$alt $want_alt (X resources spark.mod, spark.alt)"
+  # What i3 loaded last: the old values, or its defaults when there were none.
+  have_mod="${have_mod:--}" have_alt="${have_alt:--}"
+  [ "${have_mod/#-/Mod4}" != "$want_mod" ] || [ "${have_alt/#-/Mod1}" != "$want_alt" ]
 }

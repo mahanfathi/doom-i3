@@ -787,13 +787,14 @@ summary() {
   fi
   if [ "${SPARK_SESSION:-}" = 1 ] || [ "${XDG_CURRENT_DESKTOP:-}" = i3 ]; then
     # restart, not reload: only a restart re-runs spark-autostart (bar, input, wallpaper)
-    printf '  %d. Super+Shift+R restarts i3 in place: your windows stay, the new files load\n' "$n"
+    printf '  %d. %s restarts i3 in place: your windows stay, the new files load\n' "$n" "$(spark_keys Super+Shift+R)"
   else
     printf '  %d. Log out (no reboot needed). On the login screen click your name, then the gear\n' "$n"
     printf '     in the bottom-right corner, choose "Spark i3" and sign in. GNOME stays one click away.\n'
   fi
   n=$((n + 1))
-  printf '  %d. Super+/ lists every shortcut; Super+; is the command palette. Undo all: ./uninstall.sh\n' "$n"
+  printf '  %d. %s. Undo all: ./uninstall.sh\n' "$n" \
+    "$(spark_keys 'Super+/ lists every shortcut; Super+; is the command palette')"
 }
 
 main() {

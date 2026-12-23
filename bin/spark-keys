@@ -137,11 +137,19 @@ class Row:
 # --------------------------------------------------------------------------------------
 # Key names
 
-MODS = {"mod4": "Super", "mod1": "Alt", "control": "Ctrl", "ctrl": "Ctrl", "shift": "Shift",
+# The names of the Mod4 and Mod1 keys, and which of them is i3's $mod and which its $alt
+# (MOD in spark.conf), come from sparklib, like every key name the desktop shows.
+SUPER, ALT = sparklib.MOD_KEYS["super"]
+MOD_MAIN, MOD_OTHER = sparklib.mod_names()
+MODS = {"mod4": SUPER, "mod1": ALT, "control": "Ctrl", "ctrl": "Ctrl", "shift": "Shift",
         "mod5": "AltGr", "mode_switch": "AltGr", "mod3": "Mod3", "mod2": "NumLock",
         "group1": "Group1", "group2": "Group2", "group3": "Group3", "group4": "Group4"}
 MOD_ORDER = {m: i for i, m in enumerate(
-    ("Super", "Ctrl", "Alt", "AltGr", "Mod3", "NumLock", "Group1", "Group2", "Group3", "Group4", "Shift"))}
+    (SUPER, "Ctrl", ALT, "AltGr", "Mod3", "NumLock", "Group1", "Group2", "Group3", "Group4", "Shift"))}
+# The i3 page names the modifiers i3 really uses: with MOD=alt $mod is Alt and $alt is Super.
+# Its keys list $mod first, then Ctrl, then $alt ("Super+Ctrl+N", "Super+Alt+N"; with
+# MOD=alt "Alt+Ctrl+N", "Alt+Super+N"). An app's keys (tmux) keep MOD_ORDER.
+I3_MOD_ORDER = {**MOD_ORDER, MOD_MAIN: MOD_ORDER[SUPER], MOD_OTHER: MOD_ORDER[ALT]}
 
 KEYSYMS = {
     "return": "Enter", "kp_enter": "Num Enter", "escape": "Esc", "space": "Space", "tab": "Tab",
@@ -188,8 +196,8 @@ KEYCODES.update({67 + i: f"F{i + 1}" for i in range(10)})
 # Extra search words, so "win", "control" or "escape" find the rows whose keys show
 # Super, Ctrl or Esc.
 SYNONYMS = {
-    "Super": "super win windows logo meta mod4 $mod cmd", "Ctrl": "ctrl control ctl",
-    "Alt": "alt mod1 meta option $alt", "Shift": "shift", "AltGr": "altgr mod5",
+    SUPER: "super win windows logo meta mod4 $mod cmd", "Ctrl": "ctrl control ctl",
+    ALT: "alt mod1 meta option $alt", "Shift": "shift", "AltGr": "altgr mod5",
     "Enter": "enter return", "Esc": "escape esc", "Space": "space spacebar", "Tab": "tab",
     "\u2190": "left arrow", "\u2192": "right arrow", "\u2191": "up arrow", "\u2193": "down arrow",
     "`": "grave backtick backquote", "~": "tilde grave", "/": "slash", "?": "question slash",
@@ -204,6 +212,12 @@ SYNONYMS = {
     "PgUp": "pageup page up prior", "PgDn": "pagedown page down next", "Del": "delete",
     "Backspace": "backspace", "Ins": "insert",
 }
+if MOD_MAIN != SUPER:   # MOD=alt: the config's $mod is Alt, its $alt Super
+    SYNONYMS[SUPER] = SYNONYMS[SUPER].replace("$mod", "$alt")
+    SYNONYMS[ALT] = SYNONYMS[ALT].replace("$alt", "$mod")
+# Other spellings of the main modifier: mod+enter, $mod+return (and win+enter for Super).
+MOD_ALIASES = ({SUPER: ("mod", "win", "$mod")} if MOD_MAIN == SUPER
+               else {MOD_MAIN: ("mod", "$mod"), SUPER: ("win",)})
 KEY_SEP = re.compile(r" / | \u25b8 |\u2026")
 
 
@@ -252,27 +266,29 @@ def i3_key(kind: str, raw: str) -> str:
     if kind == "bindcode" and sym.isdigit():
         sym = KEYCODES.get(int(sym), "")
         if not sym:
-            return "+".join(sorted(names, key=lambda n: MOD_ORDER.get(n, 50)) + [f"Code {parts[-1]}"])
+            return "+".join(sorted(names, key=lambda n: I3_MOD_ORDER.get(n, 50)) + [f"Code {parts[-1]}"])
     if "Shift" in names and sym.lower() in SHIFTED:
         names.remove("Shift")
         disp = SHIFTED[sym.lower()]
     else:
         disp = keysym_name(sym)
-    names.sort(key=lambda n: MOD_ORDER.get(n, 50))
+    names.sort(key=lambda n: I3_MOD_ORDER.get(n, 50))
     return "+".join(names + [disp])
 
 
 def key_spellings(raw: str, disp: str) -> list[str]:
     """Other ways to write a key, as search words: the i3 config's keysym names with
-    friendly modifiers ('Mod4+Return' -> 'Super+Return'), and Super written as mod, win
-    or $mod ('mod+Enter', 'win+Enter', '$mod+Return')."""
+    friendly modifiers ('Mod4+Return' -> 'Super+Return'), and the main modifier written as
+    mod or $mod, Super also as win ('mod+Enter', 'win+Enter', '$mod+Return')."""
     parts = raw.split("+")
     forms = [disp]
     if len(parts) > 1 and parts[-1]:
         forms.append("+".join([MODS.get(m.lower(), m) for m in parts[:-1]] + parts[-1:]))
     for form in list(forms):
-        if "Super" in form:
-            forms += [form.replace("Super", alias) for alias in ("mod", "win", "$mod")]
+        for name, aliases in MOD_ALIASES.items():
+            word = re.compile(rf"(?<![A-Za-z]){name}(?![A-Za-z])")
+            if word.search(form):
+                forms += [word.sub(alias, form) for alias in aliases]
     return list(dict.fromkeys(forms))
 
 
@@ -301,10 +317,13 @@ def join_keys(keys: list[str]) -> str:
 # above its `set`, and included files see all of the parent's), names match
 # case-insensitively with the longest name winning, and includes are read once each.
 # i3 itself does not expand a variable inside another variable's value; we do, so the
-# cheatsheet shows what such a line was meant to say.
+# cheatsheet shows what such a line was meant to say. set_from_resource takes, for the X
+# resources of MOD (spark.mod, spark.alt), the value spark_mod_apply gives them, which needs
+# no X display; any other resource shows as its fallback.
 
 SET_RX = re.compile(r"(?i)^\s*set\s+(\$\S+)[ \t]+(.*)$")
-SET_RES_RX = re.compile(r"(?i)^\s*set_from_resource\s+(\$\S+)\s+\S+[ \t]*(.*)$")
+SET_RES_RX = re.compile(r"(?i)^\s*set_from_resource\s+(\$\S+)\s+(\S+)[ \t]*(.*)$")
+RESOURCES = sparklib.mod_resources()
 BIND_RX = re.compile(r"(?i)^(bindsym|bindcode)((?:\s+--[a-z_-]+)*)\s+(\S+)\s+(.*\S)\s*$")
 MODE_RX = re.compile(r'(?i)^mode\s+(?:--pango_markup\s+)?("(?:[^"\\]|\\.)*"|[^\s{]+)\s*(\{)?\s*$')
 MODE_CMD_RX = re.compile(r'(?i)(?:^|[;,])\s*(?:\[[^\]]*\]\s*)?mode\s+("(?:[^"\\]|\\.)*"|[^\s;,]+)')
@@ -399,9 +418,13 @@ class I3Config:
         except OSError:
             return
         for line in lines:
-            m = SET_RX.match(line) or SET_RES_RX.match(line)
-            if m and m.group(2).strip():
-                self.vars[m.group(1).lower()] = m.group(2)
+            m = SET_RX.match(line)
+            value = m.group(2) if m else ""
+            if not m:
+                m = SET_RES_RX.match(line)
+                value = RESOURCES.get(m.group(2), m.group(3)) if m else ""
+            if m and value.strip():
+                self.vars[m.group(1).lower()] = value
         lines = self._expand_all(lines)
         self._walk(lines, os.path.dirname(real), depth)
 
@@ -555,7 +578,8 @@ class I3Config:
                 else:
                     cmds = {b.cmd for b in chunk}
                     cmd = chunk[0].cmd if len(cmds) == 1 else None
-                desc = ann.desc if ann is not None and ann.desc else squash(chunk[0].cmd)
+                # a description may mention another key ("like Super+V"): as for MOD
+                desc = sparklib.keys(ann.desc) if ann is not None and ann.desc else squash(chunk[0].cmd)
                 meta = " ".join(dict.fromkeys(
                     ["i3", cat, ann.words if ann else ""]
                     + [b.key for b in chunk]
@@ -600,6 +624,62 @@ def i3_page() -> tuple[list[tuple[str, list[Row]]], str]:
     if not sections:
         sections = [("i3", [Row("\u2014", f"No key bindings found in {tilde(path)}")])]
     return sections, f"from {tilde(path)}"
+
+
+# With MOD=alt, i3 takes the Alt keys it binds outside its modes, so no app gets them: the
+# tmux and TSV pages mark such app keys rather than offer them as working. (No app row here
+# uses a Super key, and rofi holds the keyboard while its menu is open.)
+TAKEN_NOTE = " \u00b7 taken by i3"
+_taken: list[set[tuple[frozenset, str]]] = []
+
+
+def combo_keys(label: str) -> list[tuple[frozenset, str]]:
+    """The single keys of a cheatsheet label, as (modifiers, key): 'Ctrl+A ▸ Alt+1…5' is
+    Ctrl+A and Alt+1 … Alt+5, 'Alt+←/↓/↑/→' each arrow, 'Alt+V / Shift+V' both."""
+    out = []
+    for combo in re.split(r" / | \u25b8 ", label):
+        combo = combo.strip()
+        parts = combo.split("+")
+        mods, body = (parts[:-2], "+") if combo.endswith("++") else (parts[:-1], parts[-1])
+        rng = re.fullmatch(r"(\d)\u2026(\d)", body)
+        if rng:
+            digits = next((s for s in ("1234567890", "0123456789") if s.find(rng[1]) <= s.find(rng[2])), "")
+            bodies = list(digits[digits.find(rng[1]):digits.find(rng[2]) + 1])
+        elif len(body) > 1 and "/" in body:
+            bodies = body.split("/")
+        else:
+            bodies = [body]
+        out += [(frozenset(mods), b.upper() if len(b) == 1 else b) for b in bodies if b]
+    return out
+
+
+def i3_takes() -> set[tuple[frozenset, str]]:
+    """The Alt keys i3 binds outside its modes while MOD=alt makes Alt its $mod (as
+    combo_keys gives them); none with MOD=super."""
+    if not _taken:
+        taken: set[tuple[frozenset, str]] = set()
+        path = find_i3_config() if MOD_MAIN != SUPER else None
+        if path:
+            cfg = I3Config()
+            cfg.load(path)
+            for run in cfg.runs:
+                if run.mode is None:
+                    taken.update(k for b in run.binds for k in combo_keys(b.disp) if ALT in k[0])
+        _taken.append(taken)
+    return _taken[0]
+
+
+def mark_taken(sections: list[tuple[str, list[Row]]]) -> None:
+    """Add TAKEN_NOTE to the rows of an app's keys that i3 takes (i3_takes)."""
+    taken = i3_takes()
+    if not taken:
+        return
+    for cat, rows in sections:
+        if cat.lower().startswith("rofi"):
+            continue
+        for row in rows:
+            if any(k in taken for k in combo_keys(row.keys)):
+                row.desc += TAKEN_NOTE
 
 
 # --------------------------------------------------------------------------------------
@@ -933,13 +1013,17 @@ def tmux_page() -> tuple[list[tuple[str, list[Row]]], str]:
             continue                            # your config changed this key
         label = tmux_label([(table, k) for k in keys], prefix)
         sections.setdefault(cat + suffix, []).append(
-            Row(label, desc, squash(f"tmux {cat} {' '.join(keys)} {words} {key_words(label)}")))
+            Row(label, sparklib.keys(desc), squash(f"tmux {cat} {' '.join(keys)} {words} {key_words(label)}")))
     note = f"from {tilde(path)} \u00b7 prefix {prefix}" if path else f"tmux defaults (no ~/.tmux.conf) \u00b7 prefix {prefix}"
+    mark_taken(list(sections.items()))
     return list(sections.items()), note
 
 
 # --------------------------------------------------------------------------------------
-# TSV pages: category<TAB>keys<TAB>description[<TAB>keywords], '#' comments
+# TSV pages: category<TAB>keys<TAB>description[<TAB>keywords], '#' comments. The keys are
+# an app's own (rofi's Super+1…0 stays Super+1…0 whatever MOD says; one that i3 takes with
+# MOD=alt is marked, mark_taken); a desktop key that a description mentions ("Super+C shows
+# its history") is shown as for MOD.
 
 def read_tsv(page: str) -> list[tuple[str, str, str, str]]:
     path = os.path.join(SPARK, "cheatsheets", f"{page}.tsv")
@@ -963,9 +1047,10 @@ def tsv_page(page: str) -> tuple[list[tuple[str, list[Row]]], str]:
     sections: dict[str, list[Row]] = {}
     for cat, keys, desc, words in read_tsv(page):
         meta = f"{page} {cat} {words} {key_words(keys)}"
-        sections.setdefault(cat, []).append(Row(keys, desc, squash(meta)))
+        sections.setdefault(cat, []).append(Row(keys, sparklib.keys(desc), squash(meta)))
     if not sections:
         sections = {page: [Row("\u2014", f"Nothing here: cheatsheets/{page}.tsv is missing or empty")]}
+    mark_taken(list(sections.items()))
     notes = {"terminal": "alacritty", "zsh": "vi mode, as set up in ~/.zshrc",
              "vim": "leader: Space \u00b7 config/vim/vimrc",
              "apps": "rofi \u00b7 zathura \u00b7 ranger \u00b7 btop \u00b7 nsxiv \u00b7 copyq"}
@@ -1175,10 +1260,10 @@ def launch(page: str) -> int:
     # obvious i3 one, and Enter then ran nothing (or the wrong binding). In order, i3's
     # own bindings come first. rofi keeps the selected index while you type, so the
     # first match is the one Enter runs. Super+/ again closes it, like the key that
-    # opened it (instead of typing a "/", which matches every row's markup).
+    # opened it (instead of typing a "/", which matches every row's markup); Alt+/ with MOD=alt.
     args = ["rofi", "-show", page, "-modes", modes, *rofi_files(),
             "-matching", "normal", "-tokenize", "-no-sort",
-            "-kb-cancel", "Escape,Control+g,Control+bracketleft,Super+slash",
+            "-kb-cancel", sparklib.keys("Escape,Control+g,Control+bracketleft,Super+slash"),
             "-no-case-sensitive", "-no-show-icons"]
     try:
         os.execvp("rofi", args)
@@ -1257,7 +1342,7 @@ def print_page(page: str) -> int:
 
 def usage_error(msg: str) -> int:
     print(f"spark-keys: {msg}\n", file=sys.stderr)
-    print(__doc__.strip(), file=sys.stderr)
+    print(sparklib.keys(__doc__.strip()), file=sys.stderr)
     return 2
 
 
@@ -1268,7 +1353,7 @@ def main(argv: list[str]) -> int:
     if opt.startswith("--page="):
         opt, rest = "--page", [opt[7:]] + rest
     if opt in ("-h", "--help"):
-        print(__doc__.strip())
+        print(sparklib.keys(__doc__.strip()))   # its keys as for MOD
         return 0
     if opt == "--rofi":
         return rofi_mode(rest[0] if rest else "all")

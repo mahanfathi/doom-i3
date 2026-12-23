@@ -15,6 +15,12 @@
 #
 # The whole script runs inside one dbus-run-session, so i3, the autostarted daemons and
 # this driver (notify-send, copyq, dunstctl) share a session bus as in a real login.
+#
+# SPARK_TEST_MOD=alt walks the same keymap with Alt as the main modifier: it sets MOD=alt
+# in the repo copy's spark.conf before the install, presses Alt where the default walk
+# presses Super, and adds a few checks of its own (the X resources, the welcome card,
+# Super+Return doing nothing, Alt+;, Super+PrtSc). Without it the walk pins MOD=super, so
+# a spark.conf that says alt (it is copied from yours) does not change the default walk.
 
 # shellcheck disable=SC2317  # the probes are called indirectly (wait_until "$@", traps)
 set -u -o pipefail
@@ -47,6 +53,14 @@ while [ $# -gt 0 ]; do
     *) usage >&2; exit 2 ;;
   esac
 done
+
+# The main modifier of this walk: M is xdotool's name for it, MN the cheatsheet's.
+TEST_MOD="${SPARK_TEST_MOD:-super}"
+case "$TEST_MOD" in
+  super) M=super MN=Super ;;
+  alt) M=alt MN=Alt ;;
+  *) echo "scenario: SPARK_TEST_MOD must be super or alt, not '$TEST_MOD'" >&2; exit 125 ;;
+esac
 
 SHOTS="$OUT/shots"
 LOGS="$OUT/logs"
@@ -305,7 +319,14 @@ trap finish EXIT
 trap 'exit 130' INT TERM
 
 # ------------------------------------------------------------------ 0. install like a user
-printf 'spark-desktop scenario  %s  (Xvfb %s, %s)\n' "$(date '+%F %T')" "$GEOM" "$(uname -m)" | tee -a "$SUMMARY"
+printf 'spark-desktop scenario  %s  (Xvfb %s, %s%s)\n' "$(date '+%F %T')" "$GEOM" "$(uname -m)" \
+  "$([ "$TEST_MOD" = super ] || printf ', MOD=%s' "$TEST_MOD")" | tee -a "$SUMMARY"
+# The walk's modifier, whatever the copied spark.conf (yours) says.
+# shellcheck disable=SC2016  # expanded by the inner bash
+if [ "$(SPARK_HOME="$SPARK" bash -c '. "$SPARK_HOME/lib/spark.sh" && spark_mod')" != "$TEST_MOD" ]; then
+  SPARK_HOME="$SPARK" bash -c '. "$SPARK_HOME/lib/spark.sh" && spark_conf_set MOD "$1"' _ "$TEST_MOD"
+  note "spark.conf: MOD=$(conf_value MOD super) (SPARK_TEST_MOD=$TEST_MOD)"
+fi
 say "install"
 if need install.sh; then
   timeout 600 bash ./install.sh --no-fonts >"$LOGS/install.txt" 2>&1 </dev/null
@@ -359,6 +380,37 @@ else
   exit 1
 fi
 [ "$SESSION_HOW" = "bin/spark-session" ] || verdict SKIP spark-session "missing; started plain i3"
+if [ "$TEST_MOD" = alt ]; then
+  # spark-session merged MOD's X resources before i3 started, so i3's first load already
+  # has Alt as $mod, and mod-Mod1.conf (GET_CONFIG: the files with variables replaced).
+  xres=$(xrdb -query 2>/dev/null | awk -F':[ \t]*' '$1 == "spark.mod" || $1 == "spark.alt" { printf "%s=%s ", $1, $2 }')
+  python3 - >"$LOGS/i3-loaded-bindings.txt" 2>&1 <<'PY'
+import json, os, socket, struct, subprocess
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(subprocess.run(["i3", "--get-socketpath"], capture_output=True, text=True).stdout.strip())
+s.sendall(b"i3-ipc" + struct.pack("=II", 0, 9))
+buf = b""
+while len(buf) < 14 or len(buf) < 14 + struct.unpack("=II", buf[6:14])[0]:
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+for conf in json.loads(buf[14:]).get("included_configs") or []:
+    for line in (conf.get("variable_replaced_contents") or "").splitlines():
+        if line.startswith("bindsym"):
+            print(f"{os.path.basename(conf['path'])}: {' '.join(line.split())}")
+PY
+  # (spark-session logs its merge in spark.log; autostart's reload, had it been needed, is
+  # checked once autostart is done, at "auto: MOD kept")
+  if [ "$xres" = "spark.alt=Mod4 spark.mod=Mod1 " ] &&
+     grep -qs "\[spark-session\] MOD=alt: i3's" "$HOME/.local/state/spark-desktop/spark.log" &&
+     grep -q '^config: bindsym Mod1+Return ' "$LOGS/i3-loaded-bindings.txt" &&
+     grep -q '^mod-Mod1.conf: bindsym Mod4+Return nop' "$LOGS/i3-loaded-bindings.txt"; then
+    verdict PASS "MOD=alt resources" "${xres% } merged by spark-session before i3 started: Mod1 bindings and mod-Mod1.conf loaded"
+  else
+    verdict FAIL "MOD=alt resources" "X resources '${xres% }'; i3 loaded: $(grep -m1 'Return ' "$LOGS/i3-loaded-bindings.txt" | cut -c1-60)"
+  fi
+fi
 # i3's window events from here on: autostart starts the CopyQ server seconds later, and
 # a server start must not map CopyQ's window (hide_main_window, DESIGN.md section 9).
 i3-msg -t subscribe -m '["window"]' >"$LOGS/i3-window-events.json" 2>/dev/null &
@@ -457,23 +509,44 @@ if [ "$AUTOSTART" = 1 ]; then
   elif [ "$SESSION_HOW" = "bin/spark-session" ]; then
     verdict FAIL "session target" "no systemctl call for spark-i3-session.target (DESIGN.md section 9)"
   fi
-  if dunst_shown || grep -q 'Super+/' < <(dunstctl history 2>/dev/null); then
+  if dunst_shown || grep -q "$MN+/" < <(dunstctl history 2>/dev/null); then
     verdict PASS "auto: welcome" "first-login notification shown"
   else
-    verdict FAIL "auto: welcome" "no welcome notification (\"Super+/ shows every shortcut\")"
+    verdict FAIL "auto: welcome" "no welcome notification (\"$MN+/ shows every shortcut\")"
   fi
 fi
 shot desktop
 dunstctl close-all >/dev/null 2>&1
+if [ "$TEST_MOD" = alt ] && [ "$AUTOSTART" = 1 ]; then
+  # The welcome card names the keys as MOD has them (closing it put it in dunst's history).
+  welcome_text() {
+    dunstctl history 2>/dev/null |
+      jq -r '.data[0][] | select(.summary.data == "Welcome to Spark i3") | .body.data' 2>/dev/null
+  }
+  welcome_in_history() { dunstctl close-all >/dev/null 2>&1; [ -n "$(welcome_text)" ]; }
+  wait_until 10 welcome_in_history
+  welcome=$(welcome_text | sed 's/<[^>]*>//g' | tr -s ' \n' ' ')
+  if [[ "$welcome" == *"Alt+/ "* && "$welcome" == *"Alt+; "* && "$welcome" == *"Alt+Enter "* && "$welcome" != *Super* ]]; then
+    verdict PASS "  welcome says Alt" "the card: ${welcome:0:90}"
+  else
+    verdict FAIL "  welcome says Alt" "the card: '${welcome:0:90}'"
+  fi
+  # Autostart is past its xrdb step by now, and it found MOD's resources in place.
+  if grep -qs 'modifier changed; reloading i3' "$HOME/.local/state/spark-desktop/autostart.log"; then
+    verdict FAIL "auto: MOD kept" "spark-autostart had to merge MOD's resources and reload i3 (spark-session did not)"
+  else
+    verdict PASS "auto: MOD kept" "spark-autostart found spark.mod and spark.alt in place: no extra i3 reload"
+  fi
+fi
 
 # ------------------------------------------------------------------ 3. the key walk
 say "terminals"
 if need bin/spark-launch; then
-  key super+Return
+  key "$M+Return"
   if wait_until 10 terminals_at_least 1; then
     pause 1.2
     shot terminal
-    verdict PASS "Super+Return" "terminal open ($(n_tree_windows Alacritty) Alacritty window)"
+    verdict PASS "$MN+Return" "terminal open ($(n_tree_windows Alacritty) Alacritty window)"
     # Ultrawide centring: a lone tiled window spans CENTER_SINGLE of the output width.
     center=$(sed -nE 's/^CENTER_SINGLE=([0-9.]+).*/\1/p' spark.conf | tail -n1)
     center="${center:-0.62}"
@@ -519,10 +592,10 @@ if need bin/spark-launch; then
     fi
   else
     shot terminal
-    verdict FAIL "Super+Return" "no Alacritty window within 10 s"
+    verdict FAIL "$MN+Return" "no Alacritty window within 10 s"
   fi
   pause
-  key super+Return
+  key "$M+Return"
   if wait_until 10 terminals_at_least 2; then
     pause 2.0   # a new terminal's first frame takes a moment on llvmpipe
     shot two-terminals
@@ -533,22 +606,40 @@ if need bin/spark-launch; then
     }
     widths=$(tree_windows Alacritty | jq -c '[.[].rect.width]')
     if wait_until 3 halves; then
-      verdict PASS "Super+Return (2nd)" "two terminals side by side, widths $widths"
+      verdict PASS "$MN+Return (2nd)" "two terminals side by side, widths $widths"
     else
-      verdict FAIL "Super+Return (2nd)" "widths $widths of $(out_rect | jq '.width') px: not two halves (centring kept?)"
+      verdict FAIL "$MN+Return (2nd)" "widths $widths of $(out_rect | jq '.width') px: not two halves (centring kept?)"
+    fi
+    if [ "$TEST_MOD" = alt ]; then
+      # The old habit does nothing (mod-Mod1.conf): it must not reach the focused terminal as
+      # Enter and run what was typed there.
+      ran="$HOME/super-return-ran"
+      rm -f "$ran"
+      xdotool type --delay 40 "touch $ran"
+      pause 0.4
+      key super+Return
+      pause 1.5
+      if [ -e "$ran" ]; then
+        verdict FAIL "  Super+Return (MOD=alt)" "reached the terminal as Enter: the typed command ran"
+      elif [ "$(n_tree_windows Alacritty)" -ne 2 ]; then
+        verdict FAIL "  Super+Return (MOD=alt)" "$(n_tree_windows Alacritty) Alacritty windows now, want 2"
+      else
+        verdict PASS "  Super+Return (MOD=alt)" "does nothing: the typed command did not run, no terminal opened"
+      fi
+      key ctrl+u   # drop the typed line
     fi
   else
     shot two-terminals
-    verdict FAIL "Super+Return (2nd)" "second terminal did not appear"
+    verdict FAIL "$MN+Return (2nd)" "second terminal did not appear"
   fi
 else
-  verdict SKIP "Super+Return" "bin/spark-launch missing"
+  verdict SKIP "$MN+Return" "bin/spark-launch missing"
 fi
 
 say "cheatsheet"
 pause
 if need bin/spark-keys; then
-  if rofi_step "Super+/ cheatsheet" cheatsheet super+slash; then
+  if rofi_step "$MN+/ cheatsheet" cheatsheet "$M+slash"; then
     xdotool type --delay 60 split
     pause 0.9
     shot cheatsheet-search-split
@@ -573,14 +664,14 @@ if need bin/spark-keys; then
     # must run Super+F, not land on a zathura row further down.
     fullscreen_on() { i3-msg -t get_tree 2>/dev/null | jq -e '[.. | objects | select(.fullscreen_mode? == 1)] | length > 0' >/dev/null; }
     pause
-    key super+slash
+    key "$M+slash"
     if wait_until 6 rofi_open; then
       pause 0.6
       xdotool type --delay 40 fullscreen
       pause 0.6
       key Return
       if wait_until 4 fullscreen_on; then
-        verdict PASS "  'fullscreen' + Enter" "ran Super+F (fullscreen toggle)"
+        verdict PASS "  'fullscreen' + Enter" "ran $MN+F (fullscreen toggle)"
         i3-msg fullscreen disable >/dev/null 2>&1
       else
         verdict FAIL "  'fullscreen' + Enter" "no window went fullscreen (another row ran, or nothing)"
@@ -590,23 +681,23 @@ if need bin/spark-keys; then
       verdict FAIL "  'fullscreen' + Enter" "cheatsheet did not open"
     fi
     pause
-    key super+slash
+    key "$M+slash"
     if wait_until 6 rofi_open; then
       pause 0.6
-      key super+slash
-      if wait_until 3 rofi_closed; then verdict PASS "  Super+/ again" "closes the cheatsheet"
-      else verdict FAIL "  Super+/ again" "still open (typed a / instead)"; close_rofi; fi
+      key "$M+slash"
+      if wait_until 3 rofi_closed; then verdict PASS "  $MN+/ again" "closes the cheatsheet"
+      else verdict FAIL "  $MN+/ again" "still open (typed a / instead)"; close_rofi; fi
     fi
   fi
-  rofi_stderr_check "Super+/ cheatsheet"
+  rofi_stderr_check "$MN+/ cheatsheet"
 else
-  verdict SKIP "Super+/ cheatsheet" "bin/spark-keys missing"
+  verdict SKIP "$MN+/ cheatsheet" "bin/spark-keys missing"
 fi
 
 say "palette"
 pause
 if need bin/spark-palette; then
-  if rofi_step "Super+; palette" palette super+semicolon; then
+  if rofi_step "$MN+; palette" palette "$M+semicolon"; then
     xdotool type --delay 60 theme
     pause 0.9
     shot palette-theme
@@ -616,7 +707,7 @@ if need bin/spark-palette; then
     # An i3 command typed in full runs as typed (no row may match its words), and a bare
     # workspace number means `workspace number N` (the names carry app icons).
     pause
-    key super+semicolon
+    key "$M+semicolon"
     if wait_until 6 rofi_open; then
       pause 0.6
       xdotool type --delay 40 "workspace 2"
@@ -634,10 +725,22 @@ if need bin/spark-palette; then
     else
       verdict FAIL "  'workspace 2' + Enter" "palette did not open"
     fi
+    if [ "$TEST_MOD" = alt ]; then   # the palette's own key closes it (rofi -kb-cancel)
+      pause
+      key "$M+semicolon"
+      if wait_until 6 rofi_open; then
+        pause 0.6
+        key "$M+semicolon"
+        if wait_until 3 rofi_closed; then verdict PASS "  $MN+; again" "closes the palette"
+        else verdict FAIL "  $MN+; again" "still open (typed a ; instead)"; close_rofi; fi
+      else
+        verdict FAIL "  $MN+; again" "palette did not open"
+      fi
+    fi
   fi
-  rofi_stderr_check "Super+; palette"
+  rofi_stderr_check "$MN+; palette"
 else
-  verdict SKIP "Super+; palette" "bin/spark-palette missing"
+  verdict SKIP "$MN+; palette" "bin/spark-palette missing"
 fi
 
 say "launcher"
@@ -648,23 +751,23 @@ panel="${XDG_CACHE_HOME:-$HOME/.cache}/spark-desktop/panel.png"
 if need bin/spark-wallpaper; then wait_until 10 test -s "$panel"; fi
 if [ -s "$panel" ]; then note "image panel: $panel ($(identify -format '%wx%h' "$panel" 2>/dev/null))"
 else note "image panel: no panel.png, so the launcher shows its gradient fallback"; fi
-if ROFI_SETTLE=1.4 rofi_step "Super+d launcher" launcher super+d; then
+if ROFI_SETTLE=1.4 rofi_step "$MN+d launcher" launcher "$M+d"; then
   close_rofi
 fi
-rofi_stderr_check "Super+d launcher"
+rofi_stderr_check "$MN+d launcher"
 
 say "modes"
 for m in "r:RESIZE:resize-mode" "o:OPEN:open-mode"; do
   pause
   IFS=: read -r k want shotname <<<"$m"
-  key "super+$k"
+  key "$M+$k"
   if wait_until 3 mode_is "$want"; then
     pause 0.6
     shot "$shotname"
-    verdict PASS "Super+$k $want mode" "bar hint: '$(i3_mode | cut -c1-60)…'"
+    verdict PASS "$MN+$k $want mode" "bar hint: '$(i3_mode | cut -c1-60)…'"
   else
     shot "$shotname"
-    verdict FAIL "Super+$k $want mode" "binding state is '$(i3_mode)'"
+    verdict FAIL "$MN+$k $want mode" "binding state is '$(i3_mode)'"
   fi
   key Escape
   if wait_until 3 mode_is default; then verdict PASS "  Esc" "back to default mode"
@@ -674,32 +777,32 @@ done
 say "dropdown"
 pause
 if need bin/spark-dropdown; then
-  key super+grave
+  key "$M+grave"
   if wait_until 10 dropdown_visible; then
     pause 1.0
     shot dropdown
     floating=$(i3-msg -t get_tree | jq -r '[.. | objects | select(.window_properties?.instance? == "spark-dropdown")][0].floating')
     if [[ "$floating" == *_on ]]; then
-      verdict PASS "Super+\` dropdown" "visible and floating ($floating)"
+      verdict PASS "$MN+\` dropdown" "visible and floating ($floating)"
     else
-      verdict FAIL "Super+\` dropdown" "visible but not floating ($floating)"
+      verdict FAIL "$MN+\` dropdown" "visible but not floating ($floating)"
     fi
     pause
-    key super+grave
+    key "$M+grave"
     if wait_until 4 dropdown_hidden; then
       pause 0.6
       shot dropdown-hidden
-      verdict PASS "Super+\` again" "dropdown hidden (scratchpad)"
+      verdict PASS "$MN+\` again" "dropdown hidden (scratchpad)"
     else
       shot dropdown-hidden
-      verdict FAIL "Super+\` again" "dropdown still visible"
+      verdict FAIL "$MN+\` again" "dropdown still visible"
     fi
   else
     shot dropdown
-    verdict FAIL "Super+\` dropdown" "no spark-dropdown window within 10 s"
+    verdict FAIL "$MN+\` dropdown" "no spark-dropdown window within 10 s"
   fi
 else
-  verdict SKIP "Super+\` dropdown" "bin/spark-dropdown missing"
+  verdict SKIP "$MN+\` dropdown" "bin/spark-dropdown missing"
 fi
 
 say "notification"
@@ -727,18 +830,18 @@ pause
 dunstctl close-all >/dev/null 2>&1
 osd_called() { grep -q 'set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+' "$LOGS/wpctl.log" 2>/dev/null; }
 if ! need bin/spark-osd; then
-  verdict SKIP "Super+F12 volume card" "bin/spark-osd missing"
+  verdict SKIP "$MN+F12 volume card" "bin/spark-osd missing"
 elif [ "$(command -v wpctl)" != "$HERE/shims/wpctl" ]; then
-  verdict SKIP "Super+F12 volume card" "wpctl is not the test shim here"
+  verdict SKIP "$MN+F12 volume card" "wpctl is not the test shim here"
 else
-  key super+F12
+  key "$M+F12"
   if wait_until 4 dunst_shown && osd_called; then
     pause 0.45   # dunst's slide-in; the card stays up 1.2 s
     shot osd
-    verdict PASS "Super+F12 volume card" "spark-osd raised the fake sink to $(wpctl get-volume @DEFAULT_AUDIO_SINK@ | cut -d' ' -f2) and dunst shows its card"
+    verdict PASS "$MN+F12 volume card" "spark-osd raised the fake sink to $(wpctl get-volume @DEFAULT_AUDIO_SINK@ | cut -d' ' -f2) and dunst shows its card"
   else
     shot osd
-    verdict FAIL "Super+F12 volume card" "no card within 4 s (wpctl called: $(osd_called && echo yes || echo no))"
+    verdict FAIL "$MN+F12 volume card" "no card within 4 s (wpctl called: $(osd_called && echo yes || echo no))"
   fi
   dunstctl close-all >/dev/null 2>&1
 fi
@@ -799,12 +902,12 @@ say "wallpaper picker"
 pause
 # The first run draws a preview card per style (~/.cache/spark-desktop/thumbs).
 if need bin/spark-wallpaper; then
-  if ROFI_WAIT=20 ROFI_SETTLE=1.5 rofi_step "Super+Shift+w wallpaper" wallpaper-picker super+shift+w; then
+  if ROFI_WAIT=20 ROFI_SETTLE=1.5 rofi_step "$MN+Shift+w wallpaper" wallpaper-picker "$M+shift+w"; then
     close_rofi
   fi
-  rofi_stderr_check "Super+Shift+w wallpaper"
+  rofi_stderr_check "$MN+Shift+w wallpaper"
 else
-  verdict SKIP "Super+Shift+w wallpaper" "bin/spark-wallpaper missing"
+  verdict SKIP "$MN+Shift+w wallpaper" "bin/spark-wallpaper missing"
 fi
 
 say "theme picker"
@@ -834,14 +937,14 @@ if need bin/spark-clip; then
     copyq add "second item: spark-desktop scenario" >/dev/null 2>&1
     note "copyq server up; added two items (history: $(copyq count 2>/dev/null))"
   else
-    note "copyq server not reachable before Super+c (spark-clip should start it)"
+    note "copyq server not reachable before $MN+c (spark-clip should start it)"
   fi
-  if rofi_step "Super+c clipboard" clipboard super+c; then
+  if rofi_step "$MN+c clipboard" clipboard "$M+c"; then
     close_rofi
   fi
-  rofi_stderr_check "Super+c clipboard"
+  rofi_stderr_check "$MN+c clipboard"
 else
-  verdict SKIP "Super+c clipboard" "bin/spark-clip missing"
+  verdict SKIP "$MN+c clipboard" "bin/spark-clip missing"
 fi
 
 say "theme"
@@ -890,43 +993,127 @@ fi
 say "zen"
 pause
 if need bin/spark-zen; then
-  key super+z
+  key "$M+z"
   if wait_until 4 zen_on; then
     pause 0.8
     shot zen
-    verdict PASS "Super+z zen" "bar hidden, workspace fills the output $(out_rect)"
+    verdict PASS "$MN+z zen" "bar hidden, workspace fills the output $(out_rect)"
   else
     shot zen
-    verdict FAIL "Super+z zen" "workspace $(ws_rect) vs output $(out_rect), bar visible: $(bar_visible && echo yes || echo no)"
+    verdict FAIL "$MN+z zen" "workspace $(ws_rect) vs output $(out_rect), bar visible: $(bar_visible && echo yes || echo no)"
   fi
   pause
-  key super+z
+  key "$M+z"
   if wait_until 4 zen_off; then
     pause 0.8
     shot zen-off
-    verdict PASS "Super+z again" "bar and gaps back, workspace $(ws_rect)"
+    verdict PASS "$MN+z again" "bar and gaps back, workspace $(ws_rect)"
   else
     shot zen-off
-    verdict FAIL "Super+z again" "workspace $(ws_rect), bar visible: $(bar_visible && echo yes || echo no)"
+    verdict FAIL "$MN+z again" "workspace $(ws_rect), bar visible: $(bar_visible && echo yes || echo no)"
   fi
 else
-  verdict SKIP "Super+z zen" "bin/spark-zen missing"
+  verdict SKIP "$MN+z zen" "bin/spark-zen missing"
 fi
 
 say "system mode"
 pause
-key super+x
+key "$M+x"
 if wait_until 3 mode_is SYSTEM; then
   pause 0.6
   shot system-mode
-  verdict PASS "Super+x SYSTEM mode" "bar hint: '$(i3_mode | cut -c1-60)…'"
+  verdict PASS "$MN+x SYSTEM mode" "bar hint: '$(i3_mode | cut -c1-60)…'"
 else
   shot system-mode
-  verdict FAIL "Super+x SYSTEM mode" "binding state is '$(i3_mode)'"
+  verdict FAIL "$MN+x SYSTEM mode" "binding state is '$(i3_mode)'"
 fi
 key Escape
 if wait_until 3 mode_is default; then verdict PASS "  Esc" "cancelled, nothing else happened"
 else verdict FAIL "  Esc" "still in '$(i3_mode)'"; i3-msg 'mode "default"' >/dev/null 2>&1; fi
+
+if need bin/spark-input; then
+  say "main key toggle"
+  # System mode's m runs `spark-input mod-toggle`: spark.conf, the X resources and i3's
+  # bindings switch to the other key at once (one reload), and the other key's System mode
+  # switches back the same way (DESIGN.md 19.5). The walk goes on with its own key.
+  case "$TEST_MOD" in
+    alt) OM=super OMN=Super ;;
+    *) OM=alt OMN=Alt ;;
+  esac
+  mod_x() { if [ "$1" = alt ]; then echo Mod1; else echo Mod4; fi; }   # i3's name for a MOD value
+  i3_terminal_mod() {  # the modifier of the terminal binding i3 loaded last
+    i3-msg -r -t get_config 2>/dev/null | jq -r '.included_configs[]?.variable_replaced_contents' |
+      sed -nE 's/^bindsym (Mod[14])\+Return +exec .*spark-launch terminal.*/\1/p' | head -n1
+  }
+  main_key_is() {  # main_key_is super|alt → spark.conf, the X resources and i3 all say so
+    [ "$(conf_value MOD super)" = "$1" ] &&
+      [ "$(xrdb -query 2>/dev/null | awk -F':[ \t]*' '$1 == "spark.mod" { print $2 }')" = "$(mod_x "$1")" ] &&
+      [ "$(i3_terminal_mod)" = "$(mod_x "$1")" ]
+  }
+  main_key_card() {  # the body of the toggle's notification for KEY (closing it put it in history)
+    dunstctl close-all >/dev/null 2>&1
+    dunstctl history 2>/dev/null |   # the newest such card, whole (its body has two lines)
+      jq -r --arg s "Main key: $1" '[.data[0][] | select(.summary.data == $s) | .body.data][0] // empty' 2>/dev/null |
+      sed 's/<[^>]*>//g' | tr -s ' \n' ' '
+  }
+  card_says() { [ -n "$(main_key_card "$1")" ]; }
+  pause
+  key "$M+x"
+  wait_until 3 mode_is SYSTEM
+  key m
+  if wait_until 10 main_key_is "$OM"; then
+    wait_stable 30 2 bar_visible   # the reload watcher relaunches the bar
+    wait_until 5 card_says "$OMN"
+    card=$(main_key_card "$OMN")
+    if [[ "$card" == *"$OMN+Enter "* && "$card" == *"$OMN+X then M"* ]]; then
+      verdict PASS "$MN+x ▸ m main key" "MOD=$OM in spark.conf, spark.mod=$(mod_x "$OM"), i3 binds $OMN+Return; card: ${card:0:60}"
+    else
+      verdict FAIL "$MN+x ▸ m main key" "switched, but the notification says '${card:0:90}'"
+    fi
+  else
+    verdict FAIL "$MN+x ▸ m main key" "spark.conf MOD=$(conf_value MOD super), i3's terminal key on '$(i3_terminal_mod)', not $(mod_x "$OM")"
+  fi
+  dunstctl close-all >/dev/null 2>&1
+  pause
+  key "$OM+x"
+  if wait_until 3 mode_is SYSTEM; then
+    key m
+    if wait_until 10 main_key_is "$TEST_MOD"; then
+      wait_stable 30 2 bar_visible
+      verdict PASS "  $OMN+x ▸ m back" "the other key opened System mode; MOD=$TEST_MOD and $MN+Return again"
+    else
+      verdict FAIL "  $OMN+x ▸ m back" "after the second m: MOD=$(conf_value MOD super), i3's terminal key on '$(i3_terminal_mod)'"
+    fi
+  else
+    verdict FAIL "  $OMN+x ▸ m back" "$OMN+x did not open System mode (binding state '$(i3_mode)')"
+    i3-msg 'mode "default"' >/dev/null 2>&1
+  fi
+  if ! main_key_is "$TEST_MOD"; then   # whatever happened, the rest of the walk uses its own key
+    bin/spark-input mod "$TEST_MOD" >>"$LOGS/mod-toggle.txt" 2>&1
+    wait_until 10 main_key_is "$TEST_MOD"
+    wait_stable 30 2 bar_visible
+  fi
+  dunstctl close-all >/dev/null 2>&1
+fi
+
+if [ "$TEST_MOD" = alt ] && need bin/spark-shot; then
+  say "Super+PrtSc (MOD=alt)"
+  pause
+  # The window screenshot stays Super+PrtSc: Alt+PrtSc is the kernel's SysRq chord (Xvfb has
+  # no kernel keyboard, so only the binding itself can be checked here).
+  shots_dir=$(conf_value SCREENSHOT_DIR "")
+  shots_dir="${shots_dir:-$HOME/Pictures/Screenshots}"
+  n_shots() { find "$shots_dir" -name 'Screenshot_*.png' 2>/dev/null | wc -l; }
+  shots_before=$(n_shots)
+  new_shot() { [ "$(n_shots)" -gt "$shots_before" ]; }
+  key super+Print
+  if wait_until 8 new_shot; then
+    verdict PASS "Super+PrtSc window shot" "with MOD=alt too, it ran spark-shot window: $(find "$shots_dir" -name 'Screenshot_*.png' -newer "$LOGS/install.txt" | head -n1 | xargs -r basename)"
+  else
+    verdict FAIL "Super+PrtSc window shot" "no new screenshot in $shots_dir within 8 s"
+  fi
+  dunstctl close-all >/dev/null 2>&1
+fi
 
 say "lock"
 pause
@@ -937,7 +1124,7 @@ no_locker() { ! locker_running; }
 want_locker=i3lock
 vendor_ok i3lock-color && [ -e /etc/pam.d/i3lock ] && want_locker=i3lock-color
 if need bin/spark-lock; then
-  key super+shift+x
+  key "$M+shift+x"
   if wait_until 12 locker_running; then
     pause 1.5
     shot lock
@@ -945,9 +1132,9 @@ if need bin/spark-lock; then
     locker=i3lock
     running i3lock-color && locker=i3lock-color
     if [ "$locker" = "$want_locker" ]; then
-      verdict PASS "Super+Shift+x lock" "$locker running (dunst paused: ${paused:-?})"
+      verdict PASS "$MN+Shift+x lock" "$locker running (dunst paused: ${paused:-?})"
     else
-      verdict FAIL "Super+Shift+x lock" "$locker running, but $want_locker should lock here (logs/state/spark.log)"
+      verdict FAIL "$MN+Shift+x lock" "$locker running, but $want_locker should lock here (logs/state/spark.log)"
     fi
     pkill -u "$(id -u)" -x 'i3lock(-color)?'
     wait_until 5 no_locker
@@ -959,10 +1146,10 @@ if need bin/spark-lock; then
     fi
   else
     shot lock
-    verdict FAIL "Super+Shift+x lock" "no i3lock or i3lock-color within 12 s"
+    verdict FAIL "$MN+Shift+x lock" "no i3lock or i3lock-color within 12 s"
   fi
 else
-  verdict SKIP "Super+Shift+x lock" "bin/spark-lock missing"
+  verdict SKIP "$MN+Shift+x lock" "bin/spark-lock missing"
 fi
 pause 1.0
 shot final

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# spark-input: keyboard repeat, Caps Lock behaviour and mouse settings for the i3 session.
+# spark-input: keyboard repeat, Caps Lock behaviour, mouse settings and the main key (MOD)
+# for the i3 session.
 #
 # Reads KEY_REPEAT, CAPS, MOUSE_NATURAL_SCROLL and MOUSE_ACCEL from spark.conf. Called by
 # spark-autostart (start and every i3 reload), by spark-hotplug when a keyboard or mouse
-# appears, by spark-ime after an ibus engine switch (which resets XKB options) and by the
-# command palette (caps-toggle). Quiet when there is nothing to do, e.g. no libinput devices.
+# appears, by spark-ime after an ibus engine switch (which resets XKB options), by the
+# command palette (caps-toggle, mod-toggle) and by System mode's m (mod-toggle). Quiet when
+# there is nothing to do, e.g. no libinput devices.
 
 SPARK="${SPARK_HOME:-$HOME/spark-desktop}"
 # shellcheck source=../lib/spark.sh
@@ -14,12 +16,17 @@ set -u -o pipefail
 usage() {
   cat <<'EOF'
 usage: spark-input [apply | caps MODE [--save] | caps-reapply | caps-toggle | status] [--force]
+       spark-input mod [super | alt | toggle] | mod-toggle
 
   apply         key repeat (KEY_REPEAT), Caps Lock (CAPS) and mouse settings from spark.conf
   caps MODE     set Caps Lock for this session: esc-ctrl (tap = Esc, hold = Ctrl), esc,
                 ctrl or off; --save also writes CAPS=MODE to spark.conf
   caps-reapply  re-apply the current Caps mode (ibus engine switches reset XKB options)
   caps-toggle   flip esc-ctrl <-> off and save it in spark.conf
+  mod [KEY]     the main key that drives i3 (MOD in spark.conf); without KEY, print it.
+                super, alt or toggle saves it and, inside the session, switches i3 at once
+                (one reload); elsewhere (SSH, GNOME) i3 switches at its next reload or login
+  mod-toggle    flip super <-> alt (System mode's m and the command palette run this)
   status        show the settings and what X currently has
   --force       act even when i3 does not run this display (e.g. GNOME runs it)
 EOF
@@ -207,6 +214,49 @@ status() {
   [ "$shown" -gt 0 ] || echo "pointer     no libinput mice or touchpads"
 }
 
+# --- the main key (MOD) -------------------------------------------------------------------
+mod_resource() {  # mod_resource → spark.mod as the X server has it (Mod4, Mod1; empty: unset)
+  xrdb -query 2>/dev/null | awk -F':[ \t]*' '$1 == "spark.mod" { print $2 }'
+}
+
+mod_set() {  # mod_set super|alt|toggle → save MOD in spark.conf; inside the session, switch i3 now
+  local old new want reload_key
+  old=$(spark_mod)
+  case "$1" in
+    toggle) if [ "$old" = alt ]; then new=super; else new=alt; fi ;;
+    *) new="$1" ;;
+  esac
+  reload_key=$(spark_keys 'Super+Shift+C')   # i3 runs the old keys until it reloads
+  if ! spark_conf_set MOD "$new"; then
+    echo "spark-input: could not write $SPARK/spark.conf" >&2
+    exit 1
+  fi
+  MOD="$new"
+  if [ -z "${DISPLAY:-}" ] || ! spark_on_i3; then
+    # SSH, a TTY or GNOME: spark-autostart applies MOD at i3's next reload, spark-session at login.
+    echo "MOD=$new saved in spark.conf; i3 switches at its next reload ($reload_key) or login."
+    return 0
+  fi
+  # The X resources first (i3 reads them each time it loads its config), then one reload. The
+  # reload watcher's re-apply then finds nothing left to change and does not reload again.
+  want=Mod4
+  [ "$new" = alt ] && want=Mod1
+  if spark_mod_apply; then
+    if ! timeout 10 i3-msg reload >/dev/null 2>&1; then
+      echo "spark-input: MOD=$new saved, but i3 did not reload; press $reload_key" >&2
+      exit 1
+    fi
+  elif [ "$(mod_resource)" != "$want" ]; then
+    echo "spark-input: MOD=$new saved, but xrdb could not set spark.mod (see spark.log)" >&2
+    exit 1
+  fi
+  spark_log "main key: $old -> $new"
+  spark_notify -u low -i input-keyboard "Main key: ${new^}" \
+    "$(spark_keys "Super+Enter terminal · Super+/ shortcuts · Super+; palette
+Super+X then M switches back. Saved in spark.conf (MOD=$new).")"
+  echo "MOD=$new: ${new^} now drives i3."
+}
+
 # --- main ---------------------------------------------------------------------------------
 FORCE=0
 SAVE=0
@@ -255,6 +305,17 @@ case "${1:-apply}" in
     rm -f "$CAPS_OVERRIDE"
     spark_notify -u low -i input-keyboard "Caps Lock: $(caps_label "$new")" \
       "Saved in spark.conf (CAPS=$new)."
+    ;;
+  mod)
+    key="${2:-}"
+    case "${key,,}" in
+      '') spark_mod ;;
+      super|alt|toggle) mod_set "${key,,}" ;;
+      *) echo "spark-input: mod takes super, alt or toggle" >&2; exit 2 ;;
+    esac
+    ;;
+  mod-toggle)
+    mod_set toggle
     ;;
   status)
     status

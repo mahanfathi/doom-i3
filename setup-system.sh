@@ -60,6 +60,14 @@ say()  { printf '%s\n' "$*"; }
 warn() { printf '%swarning:%s %s\n' "$Y" "$N" "$*" >&2; }
 die()  { printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
+keys() {  # keys TEXT → TEXT with its keys as MOD (spark.conf) has them (lib/spark.sh spark_keys)
+  local out
+  # a subshell, without this script's error handling, that writes nothing (lib/spark.sh
+  # would create its state folders)
+  # shellcheck source=lib/spark.sh
+  out=$( { trap - ERR; set +eu; mkdir() { :; }; SPARK_HOME="$HERE"; . "$HERE/lib/spark.sh" && spark_keys "$1"; } 2>/dev/null ) || out=""
+  printf '%s' "${out:-$1}"
+}
 
 on_error() {  # set -e stopped us: say which command and that nothing was restarted
   printf '\n%serror:%s "%s" failed (exit %s). Nothing was restarted; fix the problem above and run ./setup-system.sh again.\n' \
@@ -254,7 +262,7 @@ finish() {
   say "     GNOME stays available: pick \"Ubuntu\" from the same gear to go back. GDM"
   say "     remembers the session you chose last."
   n=$((n + 1))
-  say "  $n. In Spark i3, Super+/ lists every shortcut and Super+; opens the command palette."
+  say "  $n. In Spark i3, $(keys 'Super+/ lists every shortcut and Super+; opens the command palette.')"
   if [ -x "$HERE/vendor/bin/picom" ] || [ -x "$HERE/vendor/bin/i3lock-color" ]; then
     say "     The vendored picom v13 and i3lock-color (vendor/bin) can run now that their"
     say "     libraries are installed; an already running Spark i3 picks them up with"

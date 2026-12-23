@@ -176,6 +176,11 @@ Added by the visual pass (§17):
 - `WS_ICONS` (on|off, default on): app icons in the workspace names (`spark-wsnames`).
 - `WALLPAPER_STYLE` (theme|aurora|dunes|waves|nebula|contours, default theme): `theme` means
   the theme's own `wallpaper_style` (or its picture); `spark-wallpaper style|pick` write it.
+Added by the fourth pass (§19):
+- `MOD` (super|alt, default super, any case): the key that drives the desktop, i3's `$mod`.
+  `alt` makes Alt `$mod` and Super `$alt`, and every key the desktop shows follows. Anything
+  else means super and is logged (`spark_mod_apply`). It applies at the next i3 reload,
+  restart or login (§19.1). The window screenshot stays `Super+PrtSc` either way.
 
 Read with bash `. lib/spark.sh` (variables appear) or `sparklib.load_conf()`. Persist toggles
 with `spark_conf_set KEY VALUE` / `sparklib.conf_set`.
@@ -253,7 +258,9 @@ fg/bg 7, fg_dim/bg 4.5, accent/bg 3, on_accent/accent 4.5.
 
 ## 7. Keymap (canonical; the i3 config implements exactly this)
 
-`$mod` = Mod4 (Super), `$alt` = Mod1. Category order below = section order in the config
+`$mod` = Mod4 (Super), `$alt` = Mod1; with `MOD=alt` (§19) `$mod` = Mod1 and `$alt` = Mod4.
+The config takes both from X resources (`set_from_resource $mod spark.mod Mod4`, `$alt`
+alike). Category order below = section order in the config
 (which is the cheatsheet order). Each row is one cheatsheet entry. Rows listing two keys
 (`h / ←`) are one annotation followed by both `bindsym` lines.
 
@@ -336,7 +343,7 @@ category word never lands on an unrelated first row)
 | `$mod+c` | `exec --no-startup-id $bin/spark-clip` | Clipboard history (registers) |
 | `Print` | `exec --no-startup-id $bin/spark-shot full` | Screenshot the screen (file + clipboard) |
 | `Shift+Print` | `exec --no-startup-id $bin/spark-shot region` | Screenshot a region |
-| `$mod+Print` | `exec --no-startup-id $bin/spark-shot window` | Screenshot the focused window |
+| `Mod4+Print` | `exec --no-startup-id $bin/spark-shot window` | Screenshot the focused window (Super whatever `MOD` says: Alt+PrtSc is the kernel's SysRq chord, §19.1) |
 | `$mod+y` | `exec --no-startup-id $bin/spark-shot region --clip` | Yank a region to the clipboard |
 | `$mod+Shift+y` | `exec --no-startup-id $bin/spark-shot window --clip` | Yank the window to the clipboard |
 
@@ -361,7 +368,7 @@ command and then shows the level as a card; §9)
 not System mode)
 | `$mod+o` | `mode "$mode_open"` | Open mode: launch an app with one key |
 | `$mod+Shift+x` | `exec --no-startup-id $bin/spark-lock` | Lock the screen now |
-| `$mod+x` | `mode "$mode_system"` | System mode: lock / log out / reboot / power off |
+| `$mod+x` | `mode "$mode_system"` | System mode: lock / log out / main key / reboot / power off |
 | `$mod+Shift+p` | `exec --no-startup-id $bin/spark-display auto` | Re-detect monitors |
 | `$mod+Shift+c` | `reload` | Reload i3 config |
 | `$mod+Shift+r` | `restart` | Restart i3 in place (keeps windows) |
@@ -382,8 +389,8 @@ also exits on `Escape`, `Return` and `Ctrl+bracketleft`):
   each runs `exec --no-startup-id $bin/spark-launch <target>; mode "default"` with targets
   `terminal, browser, files, files-gui (Shift+f), editor, monitor, gpu, claude, dashboard,
   settings, audio, network, visualizer (v), vpn-status (Shift+v), fetch (i)`.
-- `$mode_system` = `SYSTEM  l lock · e log out · shift+r reboot · shift+s power off · esc cancel`:
-  `l` → `spark-lock`, `e` → `spark-power logout`, `Shift+r` → `spark-power reboot`,
+- `$mode_system` = `SYSTEM  l lock · e log out · m main key super/alt · shift+r reboot · shift+s power off · esc cancel`:
+  `l` → `spark-lock`, `e` → `spark-power logout`, `m` → `spark-input mod-toggle` (§19.5), `Shift+r` → `spark-power reboot`,
   `Shift+s` → `spark-power poweroff` (spark-power confirms), each then `mode "default"`.
 
 Mouse: `floating_modifier $mod`, `tiling_drag modifier titlebar`.
@@ -401,9 +408,12 @@ Mouse: `floating_modifier $mod`, `tiling_drag modifier titlebar`.
   e.g. `Super+R ▸ H`.
 - `#:hide` hides the following run. Unannotated bindings land in the category "Other"
   with the raw command as their description.
-- `set $var value` variables, `include` (glob, `~`, paths relative to the including
-  file) and `\` line continuations are all resolved.
-- Key display: `$mod`/Mod4 → `Super`, Mod1 → `Alt`, Control/Ctrl → `Ctrl`, Shift →
+- `set $var value` variables, `set_from_resource` (the resources `spark.mod` and
+  `spark.alt` take the values `MOD` gives them, others their fallback), `include` (glob, `~`,
+  variables, paths relative to the including file) and `\` line continuations are all
+  resolved.
+- Key display: Mod4 → `Super`, Mod1 → `Alt` (`$mod` is whichever `MOD` makes it, and leads:
+  `$mod`, Ctrl, `$alt`), Control/Ctrl → `Ctrl`, Shift →
   `Shift`, letters in upper case, `Return` → `Enter`, `Escape` → `Esc`, `grave` → `` ` ``,
   `slash` → `/`, `semicolon` → `;`, `apostrophe` → `'`, `minus` → `-`, `backslash` → `\`,
   `bracketleft`/`bracketright` → `[`/`]`, `comma`/`period` → `,`/`.`, `space` → `Space`,
@@ -476,7 +486,9 @@ All of them take `-h`. Behaviour must match, because other files call them.
   xdg-desktop-portal-gtk.service`, and starts `spark-i3-session.target`. For the session it
   holds `systemd-inhibit --what=handle-power-key --mode=block` (logind's `HandlePowerKey`
   is `poweroff` here, and GNOME's gsd-media-keys is what normally holds that lock), so the
-  power button reaches i3, which asks first (§7). It then runs `i3` (not exec), logging to
+  power button reaches i3, which asks first (§7). Before i3 starts it merges
+  `config/xresources/Xresources` and `colors`, then `MOD`'s resources (`spark_mod_apply`,
+  §19), so i3's first load already has its modifier. It then runs `i3` (not exec), logging to
   `$SPARK_STATE/i3.log`, and on exit stops the target and the inhibitor. It degrades to
   plain `exec i3` if anything is missing.
 - `spark-autostart`: run by i3 via `exec_always`. First run in an i3 instance (marker
@@ -498,7 +510,9 @@ All of them take `-h`. Behaviour must match, because other files call them.
   --environment i3` → `spark-autotile`, `spark-hotplug` and (with `WS_ICONS=on`)
   `spark-wsnames` daemons → a one-time welcome card (the three keys in the accent, padded
   to one column, category `x-spark.plain`, no icon) recorded under `$SPARK_STATE`. A full
-  start also clears the `picom-*.crashed` markers. Re-apply runs `spark-input apply`, the
+  start also clears the `picom-*.crashed` markers. The xrdb step also runs `spark_mod_apply`
+  (§19): when `MOD`'s resources had to change (MOD edited since, or a plain-i3 login), i3
+  loaded the old ones, so it reloads i3 once. Re-apply runs `spark-input apply`, the
   xrdb merges, the idle lock, `spark-wallpaper set`, `spark-compositor start` and
   `launch.sh`, and restarts daemons that died (launch.sh also starts `spark-wsnames`, or
   runs `spark-wsnames --restore` with `WS_ICONS=off`). The reload watcher reads i3's
@@ -509,7 +523,7 @@ All of them take `-h`. Behaviour must match, because other files call them.
   missing, and each runs at most once. **i3 4.23 re-runs `exec_always` on `restart` but not
   on `reload`**, so the first run also starts `spark-autostart --watch-reload`, a
   single-instance IPC watcher that runs the re-apply on every reload (Super+Shift+c).
-- `spark-input [apply|caps MODE|caps-reapply|caps-toggle|status]`: `xset r rate
+- `spark-input [apply|caps MODE|caps-reapply|caps-toggle|mod [KEY]|mod-toggle|status]`: `xset r rate
   $KEY_REPEAT`. CAPS: `esc-ctrl` → `setxkbmap -option '' -option caps:ctrl_modifier` +
   `xcape -e 'Caps_Lock=Escape'` (restart xcape); `esc` → `caps:escape`; `ctrl` →
   `ctrl:nocaps`; `off` → clear and kill xcape. Mouse: for every pointer with libinput props
@@ -517,7 +531,8 @@ All of them take `-h`. Behaviour must match, because other files call them.
   `caps-reapply` is used after ibus engine switches. `caps-toggle` flips esc-ctrl ↔ off and
   persists it. Before any mode other than `off`, a Caps Lock left locked is released first
   (stop xcape, clear the options, one `xdotool key Caps_Lock`): the remapped key could no
-  longer unlock it.
+  longer unlock it. `mod` prints the main key; `mod super|alt|toggle` and `mod-toggle`
+  switch it (§19.5).
 - `spark-display [auto|status]`: if `DISPLAY_CMD` is set, run it. Otherwise lay out all
   connected outputs at their preferred mode (the `+` mode in `xrandr --query`) left to
   right; the primary is the current primary if it is still connected, else the largest.
@@ -819,7 +834,7 @@ every icon. Modules:
 - Shows rofi in script mode with pages as modi: `all, i3, terminal, tmux, vim, zsh, apps`,
   with the mode-switcher tabs visible. `Ctrl+l`/`Ctrl+Tab`/`Shift+→` go to the next page and
   `Ctrl+h`/`Ctrl+Shift+Tab`/`Shift+←` to the previous; `Esc`, `Ctrl+g`, `Ctrl+[` and
-  `Super+/` (the key that opened it) close. Type to search: every word, in any order,
+  `Super+/` (the key that opened it; `Alt+/` with `MOD=alt`) close. Type to search: every word, in any order,
   case-insensitive, no typos (`-matching normal -tokenize`), and matches keep the
   cheatsheet's order (`-no-sort`), so i3's own rows come first: rofi's fzf scorer favoured
   a match in the category column at the end of an unrelated row, and Enter then ran the
@@ -842,7 +857,8 @@ every icon. Modules:
   netrw, search, registers, undo, marks, spelling, folds, terminal and diff), `zsh` (vi
   mode essentials plus the user's bindkeys) and `apps` (rofi's vim keys, zathura, ranger,
   btop, nsxiv, copyq) come from `cheatsheets/<page>.tsv`
-  (`category<TAB>keys<TAB>description[<TAB>keywords]`, `#` comments). Page `tmux` is parsed
+  (`category<TAB>keys<TAB>description[<TAB>keywords]`, `#` comments; the keys are the app's
+  own and show as written, while a desktop key in a description follows `MOD`). Page `tmux` is parsed
   live from `~/.tmux.conf`: the prefix from `set -g prefix`, and for each `bind [-r] [-n]
   [-T table] KEY CMD` the description comes from the nearest comment block above it
   (else the command). Fall back to `cheatsheets/tmux.tsv` when the file is absent. Page
@@ -860,7 +876,8 @@ toggle's state in brackets. The state and hint are in the font's light weight
 (`<span weight="light">`): rofi 1.7.5 matches the raw row markup, so the markup must hold
 no digit or i3 word (with `alpha="72%"`, typing `workspace 2` matched a toggle through the
 2 of 72 and ran it). Matching is `-matching normal -tokenize` (every word, any order).
-`Super+;` and `Super+:` close it again (`-kb-cancel`). The icons are nf-md glyphs drawn in
+`Super+;` and `Super+:` close it again (`-kb-cancel`; `Alt+;` and `Alt+:` with `MOD=alt`, and
+the hints follow `MOD` too, §19). The icons are nf-md glyphs drawn in
 the theme's accent2 (`glyph_icon`, cached per colour in `~/.cache/spark-desktop/glyphs/`;
 Papirus names without PIL or the font); theme rows keep their preview cards. Actions
 include: every theme (`Theme: Midnight ✓`, with the
@@ -869,7 +886,8 @@ picker's card as the icon once it exists), the theme picker, a theme from a pict
 ~/Downloads and ~/Desktop, or a typed path, then `spark-theme from-image PATH --apply`;
 plus "Match the wallpaper picture" while `WALLPAPER` is a file), the wallpaper (pick a
 style, next style, the theme's own style, a new layout), toggles (compositor, animations,
-Caps→Esc/Ctrl via `spark-input caps-toggle`, ultrawide centring, do-not-disturb, bar,
+Caps→Esc/Ctrl via `spark-input caps-toggle`, the main key (Super ↔ Alt) via `spark-input
+mod-toggle`, ultrawide centring, do-not-disturb, bar,
 workspace icons, zen, gaps reset), the lock screen's background (`Lock screen: Wallpaper ✓ /
 Blurred desktop / Pixelated`, via `spark-palette --lock-style`), launchers (settings,
 audio, display arrangement (arandr), re-detect monitors, network, files, system monitor, GPU
@@ -1071,12 +1089,13 @@ as in the shell.
   every theme: tmux 3.4 sources the rendered theme twice without a message, and `vim -Nu
   config/vim/vimrc -es +q` is silent and loads `colorscheme spark`), what a search in the
   cheatsheet and palette can match, a malformed colour refused, and the D-Bus activation
-  rule, also for install.sh against a bus that was already running) and
-  `test/scenario.sh` (Xvfb 3440x1440 session
+  rule, also for install.sh against a bus that was already running, and `MOD=alt` (§19.4))
+  and `test/scenario.sh` (Xvfb 3440x1440 session
   via `spark-session`, a scripted key walk with a screenshot per step: the launcher with its
   image panel, the volume card (`test/shims/wpctl` fakes a sink), the showcase, the power
   menu, the wallpaper and theme pickers, a theme switch, zen, the lock (i3lock-color when
-  usable); `-s 2560x1440x24` for the 16:9 monitor) in the container. The image is labelled
+  usable); `-s 2560x1440x24` for the 16:9 monitor; `SPARK_TEST_MOD=alt`, or `run.sh --mod
+  alt`, walks it with Alt, §19.4) in the container. The image is labelled
   with a hash of the Dockerfile and the package names. Results go to an output dir given
   with `-o`.
 
@@ -1484,3 +1503,143 @@ all are fixed, and each fix has a lint or scenario check where one fits:
   `~/.gvimrc` take effect (`GUIEnter`); no undo files for the shell startup files, which
   hold API keys; `zg` writes to `~/.local/state/vim/spell`; `@spark_truecolor off` is the
   tmux opt-out that survives `spark-theme apply`; the netrw `gh` row is honest.
+
+## 19. Fourth pass: Alt as the main modifier (`MOD`)
+
+The user wanted Alt instead of Super. `MOD` (§5) picks the key. `super` stays the default and
+today's behaviour, byte for byte: the cheatsheet's pages (printed and as rofi rows), the
+palette's rows, every `-h` text and the 171 bindings i3 loads were compared with the
+previous commit.
+
+### 19.1 How the choice reaches i3
+
+- **Not through an include.** i3 4.23 expands a file's variables before it reads any of its
+  includes, so a `set` in an included file never reaches the including file's lines (a
+  later sibling include does see it). Checked in the test image with `i3 -C` and with a real
+  i3 on Xvfb pressing Super+t and Alt+t: a generated `set $mod Mod1` included where `$mod`
+  was set left every binding of the main config on Mod4. `i3 -C` does not notice either way;
+  an unexpanded `$mod+t` passes it.
+- **X resources.** `config/i3/config` reads both variables with `set_from_resource $mod
+  spark.mod Mod4` and `set_from_resource $alt spark.alt Mod1`. i3 reads the resource
+  database each time it loads its config (start, reload, restart); without the resources it
+  falls back to Mod4 and Mod1, so a session that never merged them is exactly the old one.
+  `i3 -C` never reads them (it takes the fallback even with a display).
+- **`spark_mod_apply`** (lib/spark.sh) merges `spark.mod` and `spark.alt` for MOD (super:
+  Mod4, Mod1; alt: Mod1, Mod4) with `xrdb -nocpp -merge`, returns 0 when they changed (i3
+  then holds the old ones and must reload) and logs an unknown MOD value. spark-session runs
+  it before i3 starts; spark-autostart's xrdb step runs it at every start, reload (through
+  the reload watcher) and restart, and reloads i3 once when it changed. So after editing
+  MOD, one reload (`Super+Shift+C`) is enough: it still loads the old resources, the
+  watcher's re-apply merges the new ones and reloads i3 again, and that reload's re-apply
+  finds nothing to change. A plain-i3 login gets Alt the same way. Without a running reload
+  watcher a reload re-applies nothing, however often; a restart (`exec_always` re-runs
+  spark-autostart, which also starts the watcher again) or a new login does.
+- **The window screenshot stays `Super+PrtSc`** (`Mod4+Print`, not `$mod+Print`). With
+  MOD=alt, `$mod+Print` would be Alt+PrtSc, which is the kernel's Magic SysRq chord, not a
+  key: the kernel's sysrq input filter sits on every keyboard, holds Alt+SysRq back from X
+  until Alt is released, and takes each key pressed meanwhile as a SysRq command. Ubuntu's
+  `kernel.sysrq=176` (`/etc/sysctl.d/10-magic-sysrq.conf`) enables sync, remount read-only
+  and reboot/power-off, so Alt+PrtSc followed by the toggle-bar key (Alt+B) would reboot at
+  once, and Alt+O (open mode) power off. (Under X the key also types Sys_Req with Alt
+  held, XKB's `PC_ALT_LEVEL2` type, so `$mod+Print` would not even match.) Nothing binds an
+  Alt+PrtSc chord, and the helpers leave `Super+PrtSc` as it is (§19.2).
+- **Keys only Alt needs.** i3 also expands variables in an `include` path: the bindings end
+  with `include mod-$mod.conf`, i.e. `config/i3/mod-Mod1.conf` with MOD=alt and
+  `mod-Mod4.conf` (which binds nothing) with MOD=super. mod-Mod1.conf holds bindings hidden
+  from the cheatsheet. `$alt+space`, i.e. Super+Space, runs `spark-ime toggle`: ibus's own
+  switcher hotkey is `<Super>space` (`org.freedesktop.ibus.general.hotkey triggers`, the
+  host's ibus-ui-gtk3 panel), which ibus grabs when i3 does not hold it, and it would switch
+  engines without spark-ime's layout care (§18.7 H3). `$alt+Return`, `$alt+Shift+Return`
+  and `$alt+q` are `nop`: left unbound, the old habit keys reach the focused window, where
+  a terminal takes Super+Enter as Enter and runs a half-typed command (seen on Xvfb).
+- Nothing is generated or rendered for MOD: `spark-theme render` does not read it.
+
+### 19.2 What follows MOD
+
+- **One rule, two helpers.** Text names keys as for MOD=super; bash `spark_keys [TEXT]` (no
+  TEXT: a filter for help texts) and `sparklib.keys(text)` give what to press. With
+  MOD=alt, Super and Alt trade places in every key combination that names Super (`Super+/`
+  → `Alt+/`, `Super+Alt+N` → `Alt+Super+N`, rofi's `Super+slash` → `Alt+slash`); a
+  combination without Super (an app's Alt+B, tmux's M-h shown as Alt+H) stays as it is, and
+  so does `Super+PrtSc` (§19.1). Also `spark_mod` / `sparklib.mod()` (super or alt),
+  `sparklib.mod_names()` (the key names of `$mod`, `$alt`) and `sparklib.mod_resources()`.
+  Lint holds the two helpers to the same output.
+- **Users:** the cheatsheet (the i3 page names the modifiers i3 uses, `$mod` first, and
+  takes `set_from_resource` values from `mod_resources()`, so `--print` needs no X; i3
+  descriptions; the TSV pages' descriptions; the search words `mod`, `$mod` and `alt`; its
+  `-kb-cancel`; `-h`), the palette (hints, `-kb-cancel`, `-h`), spark-autostart's welcome
+  card, spark-mark's notifications and footer, spark-launch's force-kill notice,
+  spark-theme's "not on an i3 display" message, the `-h` of spark-clip, spark-power and
+  spark-autotile, and the closing notes of `install.sh`, `uninstall.sh` (in-session warning)
+  and `setup-system.sh`.
+- **Left alone, on purpose:** an app's own keys (the TSV key columns: rofi keeps its
+  `Super+1…0` row keys with MOD=alt), comments, the README (it says Super and explains
+  MOD=alt in "Prefer Alt?"), polybar's mode hints (they name no modifier). xcape
+  (`Caps_Lock=Escape`), picom's rules and the keys scripts send (Escape, Caps_Lock) do not
+  involve Super.
+- With MOD=alt i3 takes the Alt combinations it binds, so apps no longer get them (zsh's
+  Alt+., a browser's Alt+←, Alt+Tab). The cheatsheet's tmux and TSV pages say so: with
+  MOD=alt a row whose key (any step or alternative of it) i3 binds with Alt outside its
+  modes gets " · taken by i3" (`mark_taken`; today alacritty's vi-mode Alt+V and tmux's
+  prefix Alt+1…5 and Alt+arrows). rofi's rows are exempt: rofi holds the keyboard while its
+  menu is open.
+
+### 19.3 Files
+
+`lib/spark.sh`, `lib/sparklib.py` (the default and the helpers), `config/i3/config`,
+`config/i3/mod-Mod1.conf` and `mod-Mod4.conf` (new), `bin/spark-session`,
+`bin/spark-autostart`, `bin/spark-keys`, `bin/spark-palette`, `bin/spark-mark`,
+`bin/spark-launch`, `bin/spark-theme`, `bin/spark-clip`, `bin/spark-power`,
+`bin/spark-autotile`, `bin/spark-input` (§19.5), `install.sh`, `uninstall.sh`, `setup-system.sh`, `test/checks.py`,
+`test/lint.sh`, `test/scenario.sh`, `test/run.sh`, `test/README.md`, `README.md`,
+`config/i3/config.d/README`, this file; `spark.conf` gains the line `MOD=super`.
+`test/fixtures/keymap.txt` checks the default; its window-screenshot row says `Mod4+Print`
+(§7).
+
+### 19.4 Tests
+
+- lint, section "MOD=alt": bash and python read MOD alike and an unknown value means super,
+  logged; `spark_keys` and `sparklib.keys` agree for both values (super changes nothing);
+  `i3 -C` on the config as i3 loads it with MOD=alt (`$mod` Mod1, `$alt` Mod4,
+  mod-Mod1.conf); no key bound twice in one mode with MOD=super and with alt (`checks.py
+  i3-dupes`, since `i3 -C` cannot see this); what the cheatsheet, the palette and the `-h`
+  texts show with MOD=alt (Super+PrtSc kept, exactly the three app rows marked "taken by
+  i3", none with MOD=super); the rofi close keys spark-keys and spark-palette pass rofi
+  (Super for the default, Alt for alt); spark-mark's notifications and footer, spark-launch's
+  force-kill notice and spark-theme's message, through stand-ins for notify-send, rofi,
+  i3-msg and xdotool. On the lint's Xvfb: `spark_mod_apply` merges the resources and
+  reports one change; a real i3 with the real config (minus its autostart) loads Mod1
+  bindings, mod-Mod1.conf and `Mod4+Print` (no Alt+PrtSc chord), then Mod4 and
+  mod-Mod4.conf after MOD=super and a reload, with no errors; rofi takes the Alt close keys
+  without its error dialog.
+- scenario: `SPARK_TEST_MOD=alt` (or `test/run.sh --mod alt`) sets MOD=alt in the copy's
+  spark.conf before the install and walks the same keymap with Alt, plus checks of its own:
+  spark-session merged the resources before i3 started (its spark.log line; Mod1 bindings
+  and mod-Mod1.conf loaded) and spark-autostart had no reload to do, the welcome card says
+  Alt+/, Alt+; and Alt+Enter, Super+Return in a terminal neither runs the typed command nor
+  opens a terminal, `Alt+;` closes the palette, and `Super+PrtSc` takes a window
+  screenshot. The default walk is unchanged.
+- Both parts pin MOD in the repo copy, whose spark.conf is the user's own: lint to super
+  (its MOD=alt checks use a copy of their own), the scenario to `SPARK_TEST_MOD` (super
+  unless set). A spark.conf that says `MOD=alt` therefore changes no default result.
+- The toggle (§19.5): lint runs `spark-input mod` without a display on a copy (print, set,
+  toggle, any case, a bad value refused, the comment column kept, the reload key named for
+  the MOD that still runs) and checks the palette row's state and hint and the cheatsheet's
+  System-mode row for both values. Both scenario walks press `$mod+x`, then `m`: spark.conf,
+  the X resources and i3's bindings switch to the other key, and the other key then opens
+  System mode, where `m` switches back.
+
+### 19.5 Switching without editing: `spark-input mod`
+
+The user asked for a switch that needs no editing. `spark-input mod super|alt|toggle` (and
+`mod-toggle`) saves MOD with `spark_conf_set`, which keeps the line's comment column, and,
+when i3 runs the display (`spark_on_i3`), applies it at once: `spark_mod_apply`, then one
+`i3-msg reload` when the resources changed. The reload watcher's re-apply then finds
+nothing to change, so i3 reloads once. A notification names the new keys ("Main key: Alt":
+Alt+Enter, Alt+/, Alt+;, and Alt+X then M to switch back), written for Super and passed
+through `spark_keys` with the new MOD. Without a display, or with another desktop on it
+(SSH, GNOME), it only saves, and names the reload key of the MOD that still runs. `spark-input
+mod` alone prints super or alt. Two ways in, both relative to `$mod`, so the same keys switch
+back: System mode's `m` (`$mod+x`, then `m`; the bar's System hint names it, and the
+cheatsheet lists it and can run it), and the palette's "Toggle: Main key (Super ↔ Alt)" row,
+whose state is the current key (`sparklib.mod()`).
